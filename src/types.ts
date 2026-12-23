@@ -79,6 +79,8 @@ export type CacheEntryMeta = {
     expiresAt?: number | undefined;
     /** The TTL (ms) the entry was written with — reused by `touch()` and revalidation. */
     ttl?: number | undefined;
+    /** Keep the entry this long (ms) after it expired, for stale reads. */
+    keepStale?: number | undefined;
     priority?: number | undefined;
     tags?: readonly string[] | undefined;
     metadata?: Readonly<Record<string, unknown>> | undefined;
@@ -140,8 +142,18 @@ export type EntryInfo = {
 // ==============================
 
 export type CacheSetOptions = {
-    /** Time-to-live (`60_000`, `"5m"`, `"1h30m"`…). Falls back to `defaultTTL`. */
-    ttl?: Duration;
+    /**
+     * Time-to-live (`60_000`, `"5m"`, `"1h30m"`…), `null` for "never expires", or a
+     * function of the value. `undefined` falls back to `defaultTTL`.
+     */
+    // biome-ignore lint/suspicious/noExplicitAny: keeps typed callbacks assignable
+    ttl?: Duration | null | ((value: any) => Duration | null | undefined);
+    /**
+     * Keep the entry in storage this long after it expires, so that stale reads
+     * (`staleWhileRevalidate`, `fallbackToStale`, `allowStale`) still find it.
+     * `getOrSet` sets it from `maxStale`. Default: expired entries may be deleted.
+     */
+    keepStale?: Duration;
     /**
      * Randomly shorten the TTL by up to this fraction (0–1) so that entries written
      * together do not all expire together. Default: config `ttlJitter` (0).
@@ -212,7 +224,11 @@ export type FactoryContext<T> = {
 
 export type CacheFactory<T> = (context: FactoryContext<T>) => Promise<T> | T;
 
-export type GetOrSetOptions<T> = CacheSetOptions & {
+export type GetOrSetOptions<T> = Omit<CacheSetOptions, "ttl"> & {
+    /** Like `CacheSetOptions.ttl`, with a typed value for the function form. */
+    ttl?: Duration | null | ((value: T) => Duration | null | undefined);
+    /** Return `false` to hand the value to the caller without storing it. */
+    shouldCache?: (value: T) => boolean;
     /** Serve an expired value immediately and refresh in the background. */
     staleWhileRevalidate?: boolean;
     /** TTL of the value produced by a background refresh. */
@@ -237,6 +253,37 @@ export type GetOrSetOptions<T> = CacheSetOptions & {
     /** Validate cached values; invalid ones are treated as a miss. */
     schema?: StandardSchemaV1<unknown, T>;
 };
+
+/** Options of `getOrSetMany`. */
+export type GetOrSetManyOptions<T> = Omit<
+    GetOrSetOptions<T>,
+    | "staleWhileRevalidate"
+    | "ttlOnRevalidate"
+    | "fallbackToStale"
+    | "maxStale"
+    | "crossTab"
+    | "onSet"
+> &
+    Pick<CacheSetOptions, "onSet">;
+
+export type ManyLoaderContext = {
+    /** Aborted on `timeout`, or when every caller waiting on this load gave up. */
+    signal: AbortSignal;
+    /** 1 for the first attempt, 2 for the first retry… */
+    attempt: number;
+};
+
+/**
+ * Loads the missing keys of `getOrSetMany` in one go. Return a `Map` or an object by
+ * key, or an array aligned with `keys`. Keys left out (or `undefined`) are not cached.
+ */
+export type ManyLoader<T> = (
+    keys: string[],
+    context: ManyLoaderContext
+) => ManyLoaderResult<T> | Promise<ManyLoaderResult<T>>;
+
+export type ManyLoaderResult<T> =
+    ReadonlyMap<string, T> | Readonly<Record<string, T>> | ReadonlyArray<T | undefined>;
 
 // ==============================
 // Config
@@ -285,7 +332,9 @@ export type StorageOption =
     | "sessionStorage"
     | "opfs"
     | StorageAdapter
-    | StorageFactory;
+    | StorageFactory
+    /** Fallback chain: the first backend that works is used. */
+    | readonly StorageOption[];
 
 export type LegacyMode =
     /** Move ≤0.5 entries into the 1.x layout on first read (default). */
@@ -302,7 +351,11 @@ export type CacheConfig = {
     version?: number;
     /** Key namespace. Namespaces never see, count, evict or clear each other's keys. */
     namespace?: string;
-    /** Storage backend. Default: `"indexeddb"`. */
+    /**
+     * Storage backend. Default: `"indexeddb"`. An array is a fallback chain, e.g.
+     * `["indexeddb", "memory"]` for browsers that block IndexedDB. On a server only
+     * the first item is considered (a shared memory cache would mix users' data).
+     */
     storage?: StorageOption;
 
     /** Byte budget of this namespace (default: 100 MB). */
@@ -544,13 +597,7 @@ export type DetailedStats = CacheStats & {
 // ==============================
 
 export type CacheSortField =
-    | "createdAt"
-    | "lastAccessed"
-    | "accessCount"
-    | "size"
-    | "priority"
-    | "expiresAt"
-    | "key";
+    "createdAt" | "lastAccessed" | "accessCount" | "size" | "priority" | "expiresAt" | "key";
 
 export type CacheQuery = {
     tags?: readonly string[];

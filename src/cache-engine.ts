@@ -26,13 +26,7 @@ import { acquireLeadership, getLockManager, KeyedMutex, withWebLock } from "./lo
 import { jsonSerializer, richSerializer, serializerRegistry } from "./serializer";
 import { acquireStorage } from "./storage";
 import { hasIndexedDB } from "./storage/indexeddb";
-import type {
-    StorageAdapter,
-    StoredMeta,
-    StoredRecord,
-    WriteOp,
-    WriteResult,
-} from "./storage/types";
+import type { StorageAdapter, StoredMeta, StoredRecord, WriteOp } from "./storage/types";
 import { getAge, getTimeUntilExpiry, isExpired, now as perfNow } from "./time";
 import type {
     BatchGetItem,
@@ -59,11 +53,14 @@ import type {
     ExportData,
     ExportedEntry,
     ExportOptions,
+    GetOrSetManyOptions,
     GetOrSetOptions,
     HealthStatus,
     ImportOptions,
     LatencySummary,
     LegacyExportData,
+    ManyLoader,
+    ManyLoaderResult,
     QueryResult,
     RetryOptions,
     Serializer,
@@ -144,7 +141,7 @@ type LookupMode = {
     opt?: CacheGetOptions<unknown> | undefined;
     /** Decode as a Blob (`getBlob`). */
     blob?: { type: string | undefined };
-    prefetch?: Prefetch;
+    prefetch?: Prefetch | undefined;
 };
 
 type Lookup =
@@ -153,11 +150,35 @@ type Lookup =
 
 const MISS: Lookup = { hit: false };
 
+/**
+ * Ties a pending write to the state it was computed from. Removing, clearing or
+ * explicitly writing the key kills the guard, and a dead guard's value is never stored:
+ * a slow request cannot bring back data that was invalidated while it ran.
+ */
+export type WriteGuard = { readonly key: string; readonly tags: readonly string[]; live: boolean };
+
+/** Callers waiting on one factory run (shared by all keys of a `getOrSetMany` load). */
+type FlightGroup = { controller: AbortController; waiters: number; background: boolean };
+
 type Flight = {
     promise: Promise<unknown>;
-    controller: AbortController;
-    waiters: number;
-    background: boolean;
+    group: FlightGroup;
+    guard: WriteGuard;
+    /** Started by `forceRefresh`: newer than anything a normal run may return. */
+    forced: boolean;
+};
+
+/** Overrides the lifetime computed from the options (`update` keeps the current one). */
+type Lifetime = { expiresAt: number | undefined; ttl: number | undefined };
+
+type PreparedWrite = {
+    key: string;
+    value: unknown;
+    options: CacheSetOptions;
+    guard?: WriteGuard | undefined;
+    record?: StoredRecord;
+    rawSize?: number;
+    error?: Error;
 };
 
 type PendingAccess = { lastAccessed: number; delta: number; expiresAt?: number | null };
@@ -320,8 +341,43 @@ function compact<T extends object>(obj: T): T {
     return obj;
 }
 
+/** Expired, but kept for stale reads (`keepStale`). */
+function isRetained(m: CacheEntryMeta, nowMs: number): boolean {
+    return (
+        m.keepStale !== undefined && m.expiresAt !== undefined && nowMs < m.expiresAt + m.keepStale
+    );
+}
+
+/** The `getOrSetMany` loader result, by key (`undefined` values are left out). */
+function loadedByKey<T>(keys: readonly string[], loaded: ManyLoaderResult<T>): Map<string, T> {
+    const out = new Map<string, T>();
+    if (typeof loaded !== "object" || loaded === null) {
+        throw new CacheError(
+            "The getOrSetMany loader must return a Map, an object or an array",
+            "INVALID_VALUE"
+        );
+    }
+    if (Array.isArray(loaded) && loaded.length !== keys.length) {
+        throw new CacheError(
+            `The getOrSetMany loader returned ${loaded.length} values for ${keys.length} keys`,
+            "INVALID_VALUE"
+        );
+    }
+    keys.forEach((key, i) => {
+        let value: T | undefined;
+        if (loaded instanceof Map) value = loaded.get(key);
+        else if (Array.isArray(loaded)) value = loaded[i];
+        // biome-ignore lint/suspicious/noPrototypeBuiltins: `Object.hasOwn` is newer than our browser targets
+        else if (Object.prototype.hasOwnProperty.call(loaded, key))
+            value = (loaded as Readonly<Record<string, T>>)[key];
+        if (value !== undefined) out.set(key, value);
+    });
+    return out;
+}
+
 const SET_OPTION_KEYS = [
     "ttl",
+    "keepStale",
     "ttlJitter",
     "encode",
     "forceCompress",
@@ -379,6 +435,7 @@ export class CacheEngine {
     private readonly memory: MemoryTier | null;
     private pendingAccess = new Map<string, PendingAccess>();
     private inflight = new Map<string, Flight>();
+    private readonly guards = new Map<string, Set<WriteGuard>>();
     private revalidating = new Set<string>();
     private readonly mutex = new KeyedMutex();
 
@@ -400,7 +457,16 @@ export class CacheEngine {
         const { adapter, release } = acquireStorage(
             this.storageOption,
             this.cfg.dbName,
-            this.cfg.storeName
+            this.cfg.storeName,
+            (kind, error) =>
+                this.handleError(
+                    new CacheError(
+                        `Storage "${kind}" is unavailable, falling back: ${error.message}`,
+                        "STORAGE_FALLBACK",
+                        error
+                    ),
+                    "open"
+                )
         );
         this.storage = adapter;
         this.releaseStorage = release;
@@ -475,7 +541,9 @@ export class CacheEngine {
 
     /** No timers/channels where the backend can't work (IndexedDB during SSR). */
     private canRunInBackground(): boolean {
-        return !(this.storage.kind === "indexeddb" && !hasIndexedDB());
+        if (this.storage.kind !== "indexeddb" || hasIndexedDB()) return true;
+        // A fallback chain in a browser without IndexedDB still ends up on a working backend.
+        return Array.isArray(this.storageOption) && typeof window !== "undefined";
     }
 
     /** Identity of this engine (used by the devtools). */
@@ -642,6 +710,48 @@ export class CacheEngine {
     }
 
     // ==============================
+    // Write guards
+    // ==============================
+
+    /** @internal Used by `getOrSet` and the integrations around slow work (network). */
+    openGuard(key: string, tags: readonly string[] = []): WriteGuard {
+        const guard: WriteGuard = { key, tags, live: true };
+        let set = this.guards.get(key);
+        if (!set) {
+            set = new Set();
+            this.guards.set(key, set);
+        }
+        set.add(guard);
+        return guard;
+    }
+
+    /** @internal */
+    closeGuard(guard: WriteGuard): void {
+        const set = this.guards.get(guard.key);
+        if (set?.delete(guard) && set.size === 0) this.guards.delete(guard.key);
+    }
+
+    private killGuard(guard: WriteGuard): void {
+        guard.live = false;
+        this.closeGuard(guard);
+        // Later callers must not join a run whose result is already outdated.
+        if (this.inflight.get(guard.key)?.guard === guard) this.inflight.delete(guard.key);
+    }
+
+    /** Outdate every pending write of the keys. */
+    private outdate(keys: Iterable<string>): void {
+        for (const key of keys) {
+            for (const guard of [...(this.guards.get(key) ?? [])]) this.killGuard(guard);
+        }
+    }
+
+    private outdateWhere(predicate: (guard: WriteGuard) => boolean): void {
+        for (const set of [...this.guards.values()]) {
+            for (const guard of [...set]) if (predicate(guard)) this.killGuard(guard);
+        }
+    }
+
+    // ==============================
     // Storage helpers
     // ==============================
 
@@ -672,45 +782,96 @@ export class CacheEngine {
         }
     }
 
-    /** Write with quota recovery: on QuotaExceededError evict and retry once. */
-    private async persist(ops: WriteOp[], protect: ReadonlySet<string>): Promise<WriteResult> {
-        try {
-            return await this.storage.write(this.ns, ops);
-        } catch (error) {
-            if (!(error instanceof QuotaExceededError) || !this.cfg.quotaRecovery) throw error;
-            let incoming = 0;
-            for (const op of ops) if (op.type === "put") incoming += op.meta.size;
-            const freed = await this.evictBytes(
-                Math.max(incoming * 2, this.currentSize * 0.2),
-                protect
-            );
-            if (freed === 0) throw error;
-            return this.storage.write(this.ns, ops);
-        }
+    /** Forget ≤0.5 copies of keys (default: of the namespace), or they would come back. */
+    private async dropLegacy(keys?: readonly string[]): Promise<void> {
+        if (this.cfg.legacy !== "migrate") return;
+        await this.storage.deleteLegacy?.(this.ns, keys);
     }
 
-    private resolveTTL(ttl: Duration | undefined, jitter: number | undefined): number | undefined {
-        let ms = optionalDuration(ttl ?? this.cfg.defaultTTL);
-        const j = Math.min(Math.max(jitter ?? this.cfg.ttlJitter, 0), 1);
-        if (ms !== undefined && j > 0) ms = Math.floor(ms - Math.random() * j * ms);
-        return ms;
+    /**
+     * Write with quota recovery: on QuotaExceededError evict and retry once. Records
+     * whose guard died meanwhile are left out.
+     */
+    private async persist(
+        puts: ReadonlyArray<{ key: string; record: StoredRecord; guard: WriteGuard }>
+    ): Promise<void> {
+        const attempt = async (): Promise<void> => {
+            const ops = puts
+                .filter((p) => p.guard.live)
+                .map(
+                    (p): WriteOp => ({
+                        type: "put",
+                        key: p.key,
+                        meta: p.record.meta,
+                        payload: p.record.payload,
+                    })
+                );
+            if (ops.length) await this.storage.write(this.ns, ops);
+        };
+        try {
+            await attempt();
+        } catch (error) {
+            if (!(error instanceof QuotaExceededError) || !this.cfg.quotaRecovery) throw error;
+            const incoming = puts.reduce((sum, p) => sum + p.record.meta.size, 0);
+            const freed = await this.evictBytes(
+                Math.max(incoming * 2, this.currentSize * 0.2),
+                new Set(puts.map((p) => p.key))
+            );
+            if (freed === 0) throw error;
+            await attempt();
+        }
+        await this.dropLegacy(puts.map((p) => p.key)).catch((err) =>
+            this.handleError(toError(err), "migrate")
+        );
+    }
+
+    /** Larger than the whole budget (or a tag quota): storing it would evict everything else. */
+    private isOversized(meta: StoredMeta): boolean {
+        return (
+            meta.size > this.cfg.maxSize ||
+            this.cfg.tagQuotas.some(([tag, q]) => meta.size > q.maxSize && meta.tags?.includes(tag))
+        );
+    }
+
+    private oversizedError(key: string, meta: StoredMeta): CacheError {
+        return new CacheError(
+            `"${key}" was not cached: its ${meta.size} bytes exceed the size budget`,
+            "ENTRY_TOO_LARGE"
+        );
+    }
+
+    /** The lifetime part of an entry's metadata. */
+    private lifetimeOf(
+        value: unknown,
+        opt: CacheSetOptions,
+        nowMs: number,
+        fixed?: Lifetime
+    ): Pick<StoredMeta, "expiresAt" | "ttl" | "keepStale"> {
+        const keepStale = optionalDuration(opt.keepStale);
+        // A plugin's beforeSet may still set its own TTL.
+        if (fixed && opt.ttl === undefined) return { ...fixed, keepStale };
+        let ttl = typeof opt.ttl === "function" ? opt.ttl(value) : opt.ttl;
+        if (ttl === undefined) ttl = this.cfg.defaultTTL;
+        let ms = ttl === null ? undefined : optionalDuration(ttl);
+        const jitter = Math.min(Math.max(opt.ttlJitter ?? this.cfg.ttlJitter, 0), 1);
+        if (ms !== undefined && jitter > 0) ms = Math.floor(ms - Math.random() * jitter * ms);
+        return { expiresAt: ms === undefined ? undefined : nowMs + ms, ttl: ms, keepStale };
     }
 
     private async buildRecord(
         value: unknown,
-        opt: CacheSetOptions
+        opt: CacheSetOptions,
+        lifetime?: Lifetime
     ): Promise<{ record: StoredRecord; rawSize: number }> {
         const encoded = await encodeValue(this.codec, value, opt as EncodeOptions);
         const nowMs = Date.now();
-        const ttl = this.resolveTTL(opt.ttl, opt.ttlJitter);
         const tags = opt.tags?.length ? [...new Set(opt.tags)] : undefined;
         const meta: StoredMeta = compact({
             ...encoded.meta,
             createdAt: nowMs,
             lastAccessed: nowMs,
             accessCount: 0,
-            expiresAt: ttl === undefined ? undefined : nowMs + ttl,
-            ttl,
+            ...this.lifetimeOf(value, opt, nowMs, lifetime),
             priority: opt.priority,
             tags,
             metadata: opt.metadata,
@@ -730,6 +891,21 @@ export class CacheEngine {
     // ==============================
 
     async set<T>(key: string, value: T, opt?: CacheSetOptions): Promise<void> {
+        return this.store(key, value, opt);
+    }
+
+    /** @internal `set`, for a value computed under a guard (skipped when it died). */
+    async setGuarded(guard: WriteGuard, value: unknown, opt?: CacheSetOptions): Promise<void> {
+        if (guard.live) await this.store(guard.key, value, opt, guard);
+    }
+
+    private async store(
+        key: string,
+        value: unknown,
+        opt: CacheSetOptions | undefined,
+        guard?: WriteGuard,
+        lifetime?: Lifetime
+    ): Promise<void> {
         const started = perfNow();
         let ok = false;
         try {
@@ -738,8 +914,8 @@ export class CacheEngine {
             // Plugins may adjust the options (e.g. forceCompress) — work on a copy.
             const options: CacheSetOptions = { ...opt };
             if (!(await this.runBeforeSet(key, value, options))) return;
-            const { record, rawSize } = await this.buildRecord(value, options);
-            await this.commit(key, value, record, options, rawSize);
+            const { record, rawSize } = await this.buildRecord(value, options, lifetime);
+            await this.commit({ key, value, options, record, rawSize, guard });
             ok = true;
         } catch (error) {
             this.handleError(toError(error), "set");
@@ -762,37 +938,87 @@ export class CacheEngine {
         return true;
     }
 
-    /** Persist one prepared record and run the bookkeeping shared by set/setBlob/update. */
-    private async commit(
-        key: string,
-        value: unknown,
-        record: StoredRecord,
-        options: CacheSetOptions,
-        rawSize: number | undefined
-    ): Promise<void> {
-        await this.persist(
-            [{ type: "put", key, meta: record.meta, payload: record.payload }],
-            new Set([key])
-        );
-        this.pendingAccess.delete(key);
-        const m = this.indexPut(key, record.meta);
-        if (this.memory) {
-            if (rawSize !== undefined) this.memory.set(key, value, rawSize, m.expiresAt);
-            else this.memory.delete(key);
+    /** Persist prepared records in ONE transaction and run the bookkeeping of a write. */
+    private async commitAll(items: PreparedWrite[]): Promise<void> {
+        const accepted: Array<PreparedWrite & { record: StoredRecord; guard: WriteGuard }> = [];
+        const oversized: string[] = [];
+        for (const item of items) {
+            if (!item.record || item.guard?.live === false) continue;
+            if (this.isOversized(item.record.meta)) {
+                if (!item.guard) this.outdate([item.key]);
+                item.error = this.oversizedError(item.key, item.record.meta);
+                this.handleError(item.error, "set");
+                oversized.push(item.key);
+                continue;
+            }
+            let guard = item.guard;
+            if (!guard) {
+                // An explicit write is newer than anything still being computed.
+                this.outdate([item.key]);
+                guard = this.openGuard(item.key, item.options.tags);
+            }
+            accepted.push({ ...item, record: item.record, guard });
         }
-        await this.enforceBudgets().catch((err) => this.handleError(toError(err), "evict"));
+        try {
+            // Don't keep serving the value an oversized one was meant to replace.
+            const replaced = oversized.filter((key) => this.meta.has(key));
+            if (replaced.length) await this.deleteKeys(replaced, false);
+            if (accepted.length === 0) return;
+            await this.persist(accepted);
 
-        if (this.cfg.enableStats) {
-            this.stats.sets++;
-            this.refreshCountStats();
+            // Removed or overwritten while we were writing: that change speaks for the key.
+            const current = accepted.filter((item) => item.guard.live);
+            const entries: Array<[(typeof current)[number], CacheEntryMeta]> = [];
+            for (const item of current) {
+                this.pendingAccess.delete(item.key);
+                const m = this.indexPut(item.key, item.record.meta);
+                entries.push([item, m]);
+                if (item.rawSize !== undefined)
+                    this.memory?.set(item.key, item.value, item.rawSize, m.expiresAt);
+                else this.memory?.delete(item.key);
+            }
+            await this.enforceBudgets(new Set(current.map((i) => i.key))).catch((err) =>
+                this.handleError(toError(err), "evict")
+            );
+            if (this.cfg.enableStats) {
+                this.stats.sets += accepted.length;
+                this.refreshCountStats();
+            }
+            // The data is stored: nothing below may fail the write or hide it from other tabs.
+            this.broadcast(
+                "set",
+                accepted.map((i) => i.key)
+            );
+            for (const [item, m] of entries) {
+                const { key, value, options, record } = item;
+                for (const plugin of this.plugins) {
+                    try {
+                        await plugin.afterSet?.(
+                            key,
+                            value,
+                            this.entryView(m, record.payload),
+                            options
+                        );
+                    } catch (error) {
+                        this.handleError(toError(error), "set");
+                    }
+                }
+                this.emit("set", { event: "set", key, value, timestamp: Date.now() });
+            }
+            for (const { key, value, options } of accepted) {
+                try {
+                    options.onSet?.(key, value);
+                } catch (error) {
+                    this.handleError(toError(error), "set");
+                }
+            }
+        } finally {
+            for (const item of accepted) this.closeGuard(item.guard);
         }
-        for (const plugin of this.plugins) {
-            if (plugin.afterSet)
-                await plugin.afterSet(key, value, this.entryView(m, record.payload), options);
-        }
-        this.emit("set", { event: "set", key, value, timestamp: Date.now() });
-        options.onSet?.(key, value);
-        this.broadcast("set", [key]);
+    }
+
+    private commit(item: PreparedWrite): Promise<void> {
+        return this.commitAll([item]);
     }
 
     async remove(key: string): Promise<boolean> {
@@ -818,12 +1044,13 @@ export class CacheEngine {
     }
 
     /**
-     * Delete keys in ONE transaction. With `vetoable`, plugins' `beforeDelete` may
-     * keep keys. Returns the keys that actually existed and were removed.
+     * Delete keys in ONE transaction. `requested` deletions (as opposed to dropping
+     * unreadable entries) can be vetoed by plugins' `beforeDelete` and outdate pending
+     * writes. Returns the keys that actually existed and were removed.
      */
-    private async deleteKeys(keys: readonly string[], vetoable: boolean): Promise<string[]> {
+    private async deleteKeys(keys: readonly string[], requested: boolean): Promise<string[]> {
         let targets = [...new Set(keys)];
-        if (vetoable && this.plugins.some((p) => p.beforeDelete)) {
+        if (requested && this.plugins.some((p) => p.beforeDelete)) {
             const allowed: string[] = [];
             for (const key of targets) {
                 let proceed = true;
@@ -839,6 +1066,8 @@ export class CacheEngine {
         }
         if (targets.length === 0) return [];
 
+        await this.dropLegacy(targets);
+        if (requested) this.outdate(targets);
         const result = await this.storage.write(
             this.ns,
             targets.map((key) => ({ type: "delete", key }))
@@ -859,7 +1088,7 @@ export class CacheEngine {
             }
             this.emit("delete", { event: "delete", key, timestamp: Date.now() });
         }
-        this.broadcast("delete", targets);
+        this.broadcast(requested ? "delete" : "evict", targets);
         return deleted;
     }
 
@@ -871,6 +1100,8 @@ export class CacheEngine {
                 if (plugin.beforeClear && (await plugin.beforeClear()) === false) return 0;
             }
             const count = this.meta.size;
+            await this.dropLegacy();
+            this.outdateWhere(() => true);
             await this.storage.clear(this.ns);
             this.resetIndex();
             this.memory?.clear();
@@ -1005,6 +1236,16 @@ export class CacheEngine {
 
         const nowMs = Date.now();
         let m = this.meta.get(key);
+        // Everything below awaits. Shared state (index, memory tier) is only updated while
+        // the entry is still the one we started from; a newer write always wins.
+        const isCurrent = (): boolean => this.meta.get(key) === m;
+        const adopt = (record: StoredRecord, allowed: boolean): CacheEntryMeta =>
+            allowed && isCurrent()
+                ? this.indexPut(key, record.meta)
+                : ({ ...record.meta, key } as CacheEntryMeta);
+        const dropInvalid = async (): Promise<void> => {
+            if (!peek && isCurrent()) await this.deleteKeys([key], false).catch(() => undefined);
+        };
 
         // Memory tier.
         if (this.memory && !mode.blob && m && !isExpired(m.expiresAt, nowMs)) {
@@ -1012,7 +1253,7 @@ export class CacheEngine {
             if (cached) {
                 const validated = await this.validate(key, cached.value, mode.schema);
                 if (!validated.ok) {
-                    if (!peek) await this.deleteKeys([key], false).catch(() => undefined);
+                    await dropInvalid();
                     return this.recordMiss(key, mode);
                 }
                 return this.recordHit(
@@ -1034,11 +1275,16 @@ export class CacheEngine {
             // or it may still sit in ≤0.5 data (migrated on the fly).
             if (!this.cfg.readThrough && this.cfg.legacy !== "migrate")
                 return this.recordMiss(key, mode);
-            record = this.cfg.readThrough
-                ? await this.fetchRecord(key, mode.prefetch)
-                : await this.migrateLegacyKey(key);
+            const guard = this.openGuard(key);
+            try {
+                record = this.cfg.readThrough
+                    ? await this.fetchRecord(key, mode.prefetch)
+                    : await this.migrateLegacyKey(key);
+            } finally {
+                this.closeGuard(guard);
+            }
             if (!record) return this.recordMiss(key, mode);
-            m = this.indexPut(key, record.meta);
+            m = adopt(record, guard.live);
         }
 
         let stale = false;
@@ -1046,13 +1292,13 @@ export class CacheEngine {
             // The index may be stale: another tab could have refreshed the entry.
             record ??= await this.fetchRecord(key, mode.prefetch, false);
             if (!record) {
-                this.forget(key);
+                if (isCurrent()) this.forget(key);
                 return this.recordMiss(key, mode);
             }
-            m = this.indexPut(key, record.meta);
+            m = adopt(record, true);
             if (isExpired(m.expiresAt, nowMs)) {
                 if (!mode.allowStale) {
-                    if (!peek) await this.expireKeys([key]);
+                    if (!peek && !isRetained(m, nowMs)) await this.expireKeys([key]);
                     return this.recordMiss(key, mode);
                 }
                 stale = true;
@@ -1062,7 +1308,7 @@ export class CacheEngine {
         record ??= await this.fetchRecord(key, mode.prefetch, false);
         if (!record) {
             // Index/storage drift (deleted elsewhere) — heal and report a miss.
-            this.forget(key);
+            if (isCurrent()) this.forget(key);
             return this.recordMiss(key, mode);
         }
 
@@ -1084,19 +1330,19 @@ export class CacheEngine {
             });
         } else {
             const decoded = await this.decodeValue(key, record);
+            // A schema migration rewrites the entry: continue with its new metadata.
+            if (decoded.ok && decoded.meta) m = decoded.meta;
             if (!decoded.ok) {
-                if (!peek) await this.deleteKeys([key], false).catch(() => undefined);
+                await dropInvalid();
                 return this.recordMiss(key, mode);
             }
             const validated = await this.validate(key, decoded.value, mode.schema);
             if (!validated.ok) {
-                if (!peek) await this.deleteKeys([key], false).catch(() => undefined);
+                await dropInvalid();
                 return this.recordMiss(key, mode);
             }
             value = validated.value;
-            // A schema migration may have rewritten the entry: use the current metadata.
-            m = this.meta.get(key) ?? m;
-            if (this.memory && !stale) {
+            if (this.memory && !stale && isCurrent()) {
                 this.memory.set(key, decoded.value, m.originalSize ?? m.size, m.expiresAt);
             }
         }
@@ -1106,7 +1352,8 @@ export class CacheEngine {
     private async decodeValue(
         key: string,
         record: StoredRecord
-    ): Promise<{ ok: true; value: unknown } | { ok: false }> {
+    ): Promise<{ ok: true; value: unknown; meta?: CacheEntryMeta | undefined } | { ok: false }> {
+        const before = this.meta.get(key);
         if (record.meta.kind === "blob") {
             return { ok: true, value: await decryptPayload(this.codec, record) };
         }
@@ -1117,15 +1364,24 @@ export class CacheEngine {
             if (!this.cfg.migrate) return { ok: false };
             value = await this.cfg.migrate(value, have, key);
             if (value === undefined) return { ok: false };
-            await this.rewrite(key, value, record.meta).catch((err) =>
-                this.handleError(toError(err), "migrate")
-            );
+            if (before?.createdAt === record.meta.createdAt) {
+                const meta = await this.rewrite(key, value, record.meta, before).catch((err) => {
+                    this.handleError(toError(err), "migrate");
+                    return undefined;
+                });
+                return { ok: true, value, meta };
+            }
         }
         return { ok: true, value };
     }
 
-    /** Re-encode a value in place, keeping its lifetime and metadata. */
-    private async rewrite(key: string, value: unknown, previous: StoredMeta): Promise<void> {
+    /** Re-encode a value in place, unless the entry (`before`) was replaced meanwhile. */
+    private async rewrite(
+        key: string,
+        value: unknown,
+        previous: StoredMeta,
+        before: CacheEntryMeta
+    ): Promise<CacheEntryMeta | undefined> {
         const encoded = await encodeValue(this.codec, value, {
             encrypt: previous.isEncrypted,
             encode: previous.isEncoded,
@@ -1135,9 +1391,16 @@ export class CacheEngine {
             ...encoded.meta,
             schemaVersion: this.cfg.schemaVersion,
         });
-        await this.persist([{ type: "put", key, meta, payload: encoded.payload }], new Set([key]));
-        this.indexPut(key, meta);
-        this.broadcast("set", [key]);
+        if (this.meta.get(key) !== before) return undefined;
+        const guard = this.openGuard(key, meta.tags);
+        try {
+            await this.persist([{ key, record: { meta, payload: encoded.payload }, guard }]);
+            if (!guard.live) return undefined;
+            this.broadcast("set", [key]);
+            return this.indexPut(key, meta);
+        } finally {
+            this.closeGuard(guard);
+        }
     }
 
     private async validate(
@@ -1192,7 +1455,7 @@ export class CacheEngine {
             }
             this.applyPluginExpiry(key, m, entry);
         }
-        mode.opt?.onGet?.(key, value);
+        this.notifyGet(key, value, mode);
         return { hit: true, value, meta: m, stale, fromMemory };
     }
 
@@ -1206,8 +1469,16 @@ export class CacheEngine {
         for (const plugin of this.plugins) {
             if (plugin.afterGet) await plugin.afterGet(key, null, null, mode.opt);
         }
-        mode.opt?.onGet?.(key, null);
+        this.notifyGet(key, null, mode);
         return MISS;
+    }
+
+    private notifyGet(key: string, value: unknown, mode: LookupMode): void {
+        try {
+            mode.opt?.onGet?.(key, value);
+        } catch (error) {
+            this.handleError(toError(error), "get");
+        }
     }
 
     /** A plugin (e.g. TTLRefreshPlugin) may have changed `entry.expiresAt` in afterGet. */
@@ -1221,12 +1492,17 @@ export class CacheEngine {
         if (!this.cfg.persistAccessMetadata) this.flushQuietly();
     }
 
-    /** Delete keys only if they are still expired in storage. */
+    /** Delete keys only if they are still expired in storage (and not kept for stale reads). */
     private async expireKeys(keys: readonly string[]): Promise<string[]> {
         const nowMs = Date.now();
         const result = await this.storage.write(
             this.ns,
-            keys.map((key) => ({ type: "deleteIfExpired", key, now: nowMs }))
+            keys
+                .filter((key) => {
+                    const m = this.meta.get(key);
+                    return !m || !isRetained(m, nowMs);
+                })
+                .map((key) => ({ type: "deleteIfExpired", key, now: nowMs }))
         );
         const deleted = new Set(result.deleted);
         const survivors: string[] = [];
@@ -1249,7 +1525,9 @@ export class CacheEngine {
         }
         if (deleted.size) {
             this.refreshCountStats();
-            this.broadcast("delete", [...deleted]);
+            await this.dropLegacy([...deleted]);
+            // Not "delete": an expiry must not outdate what other tabs are computing.
+            this.broadcast("evict", [...deleted]);
         }
         return [...deleted];
     }
@@ -1262,6 +1540,7 @@ export class CacheEngine {
         const revalidate = opt.revalidate;
         if (!revalidate || this.revalidating.has(key)) return;
         this.revalidating.add(key);
+        const guard = this.openGuard(key, meta.tags);
         void (async () => {
             try {
                 let fresh: unknown;
@@ -1271,14 +1550,16 @@ export class CacheEngine {
                     this.handleError(toError(err), "revalidate");
                     return;
                 }
-                await this.set(key, fresh, {
+                await this.setGuarded(guard, fresh, {
                     ttl: opt.ttlOnRevalidate ?? meta.ttl,
                     tags: meta.tags,
                     metadata: meta.metadata,
                     priority: meta.priority,
                     encrypt: meta.isEncrypted,
+                    ...(meta.keepStale !== undefined ? { keepStale: meta.keepStale } : {}),
                 }).catch(() => undefined);
             } finally {
+                this.closeGuard(guard);
                 this.revalidating.delete(key);
             }
         })();
@@ -1307,6 +1588,21 @@ export class CacheEngine {
         }
     }
 
+    /**
+     * A lookup that is still true when it returns: a write landing while we were reading
+     * makes a miss outdated, and running the factory would then overwrite newer data.
+     */
+    private async settledLookup(key: string, mode: LookupMode): Promise<Lookup> {
+        const guard = this.openGuard(key);
+        try {
+            const found = await this.lookup(key, mode);
+            if (guard.live || (found.hit && !found.stale)) return found;
+        } finally {
+            this.closeGuard(guard);
+        }
+        return this.lookup(key, { ...mode, prefetch: undefined, peek: true });
+    }
+
     private withinMaxStale(m: CacheEntryMeta, maxStale: number | undefined): boolean {
         if (maxStale === undefined || m.expiresAt === undefined) return true;
         return Date.now() - m.expiresAt <= maxStale;
@@ -1323,7 +1619,7 @@ export class CacheEngine {
 
         let stale: { value: T; meta: CacheEntryMeta } | undefined;
         if (!opt?.forceRefresh) {
-            const found = await this.lookup(key, { allowStale: wantsStale, schema });
+            const found = await this.settledLookup(key, { allowStale: wantsStale, schema });
             if (found.hit && !found.stale) return found.value as T;
             if (found.hit && found.stale && this.withinMaxStale(found.meta, maxStale)) {
                 stale = { value: found.value as T, meta: found.meta };
@@ -1351,6 +1647,38 @@ export class CacheEngine {
         }
     }
 
+    /**
+     * The run in progress for this key that a new caller may join. A forced refresh only
+     * joins another forced refresh: it asks for data newer than a normal run may return.
+     */
+    private joinable(key: string, forced: boolean): Flight | undefined {
+        const flight = this.inflight.get(key);
+        if (!flight) return undefined;
+        if (flight.group.controller.signal.aborted || (forced && !flight.forced)) {
+            this.killGuard(flight.guard);
+            return undefined;
+        }
+        return flight;
+    }
+
+    /** Register a run; it is unregistered when `promise` settles. */
+    private addFlight(
+        guard: WriteGuard,
+        group: FlightGroup,
+        forced: boolean,
+        promise: Promise<unknown>
+    ): Flight {
+        const flight: Flight = { promise, group, guard, forced };
+        flight.promise = promise.finally(() => {
+            this.closeGuard(guard);
+            if (this.inflight.get(guard.key) === flight) this.inflight.delete(guard.key);
+        });
+        // Rejections are delivered to waiters; don't leave the shared promise unhandled.
+        flight.promise.catch(() => undefined);
+        this.inflight.set(guard.key, flight);
+        return flight;
+    }
+
     /** Join the in-progress factory run for this key, or start one. */
     private flight<T>(
         key: string,
@@ -1359,43 +1687,38 @@ export class CacheEngine {
         stale: T | undefined,
         background: boolean
     ): Promise<T> {
-        let flight = this.inflight.get(key);
+        const forced = opt?.forceRefresh === true;
+        let flight = this.joinable(key, forced);
         if (!flight) {
-            const controller = new AbortController();
-            const created: Flight = {
-                promise: Promise.resolve(),
-                controller,
+            const group: FlightGroup = {
+                controller: new AbortController(),
                 waiters: 0,
                 background,
             };
-            created.promise = this.runFlight(
-                key,
-                factory,
-                opt,
-                stale,
-                background,
-                controller
-            ).finally(() => {
-                if (this.inflight.get(key) === created) this.inflight.delete(key);
-            });
-            // Rejections are delivered to waiters; don't leave the shared promise unhandled.
-            created.promise.catch(() => undefined);
-            this.inflight.set(key, created);
-            flight = created;
+            const guard = this.openGuard(key, opt?.tags);
+            flight = this.addFlight(
+                guard,
+                group,
+                forced,
+                this.runFlight(guard, factory, opt, stale, background, group.controller)
+            );
         } else if (!background) {
-            flight.background = false;
+            flight.group.background = false;
         }
         if (background) return flight.promise as Promise<T>;
         return this.waitFor(flight, opt?.signal) as Promise<T>;
     }
 
-    private waitFor(flight: Flight, signal: AbortSignal | undefined): Promise<unknown> {
-        flight.waiters++;
+    private waitFor(
+        { promise, group }: Pick<Flight, "promise" | "group">,
+        signal: AbortSignal | undefined
+    ): Promise<unknown> {
+        group.waiters++;
         const leave = (): void => {
-            flight.waiters--;
+            group.waiters--;
         };
-        if (!signal) return flight.promise.finally(leave);
-        return raceAbort(flight.promise, signal).then(
+        if (!signal) return promise.finally(leave);
+        return raceAbort(promise, signal).then(
             (value) => {
                 leave();
                 return value;
@@ -1403,91 +1726,238 @@ export class CacheEngine {
             (error) => {
                 leave();
                 // Last interested caller gave up: abort the factory too.
-                if (signal.aborted && flight.waiters <= 0 && !flight.background) {
-                    flight.controller.abort(abortReason(signal));
+                if (signal.aborted && group.waiters <= 0 && !group.background) {
+                    group.controller.abort(abortReason(signal));
                 }
                 throw error;
             }
         );
     }
 
+    /** Abort `controller` after `timeout`; covers waiting for locks and retries as well. */
+    private async withTimeout<T>(
+        label: string,
+        timeout: Duration | undefined,
+        controller: AbortController,
+        fn: () => Promise<T>
+    ): Promise<T> {
+        const ms = optionalDuration(timeout);
+        if (ms === undefined) return fn();
+        const timer = setTimeout(
+            () => controller.abort(new TimeoutError(`${label} timed out after ${ms}ms`)),
+            ms
+        );
+        unref(timer);
+        try {
+            return await fn();
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
     private async runFlight<T>(
-        key: string,
+        guard: WriteGuard,
         factory: CacheFactory<T>,
         opt: GetOrSetOptions<T> | undefined,
         stale: T | undefined,
         refresh: boolean,
         controller: AbortController
     ): Promise<T> {
-        const crossTab = opt?.crossTab ?? this.cfg.singleFlightCrossTab;
-        if (crossTab && getLockManager()) {
+        const { key } = guard;
+        const run = (): Promise<T> =>
+            this.runFactory(guard, factory, opt, stale, refresh, controller);
+        return this.withTimeout(`getOrSet("${key}")`, opt?.timeout, controller, async () => {
+            const crossTab = opt?.crossTab ?? this.cfg.singleFlightCrossTab;
+            if (!crossTab || !getLockManager()) return run();
             return withWebLock(
                 `cachecraft:${this.cfg.dbName}:${this.cfg.storeName}:${this.ns}:${key}`,
                 async () => {
                     // Another tab may have produced the value while we waited for the lock.
                     if (!opt?.forceRefresh) {
                         const fresh = await this.lookup(key, {
+                            peek: true, // the caller's miss is already counted
                             schema: opt?.schema as StandardSchemaV1<unknown, unknown> | undefined,
                         });
                         if (fresh.hit && !fresh.stale) return fresh.value as T;
                     }
-                    return this.runFactory(key, factory, opt, stale, refresh, controller);
+                    return run();
                 },
                 { signal: controller.signal }
             );
+        });
+    }
+
+    /** Run `fn` until it succeeds, the retries are used up or the signal aborts. */
+    private async retrying<T>(
+        options: number | RetryOptions | undefined,
+        signal: AbortSignal,
+        fn: (attempt: number) => T | Promise<T>
+    ): Promise<T> {
+        const retry = normalizeRetry(options);
+        let delay = retry.delay;
+        for (let attempt = 1; ; attempt++) {
+            if (signal.aborted) throw abortReason(signal);
+            try {
+                return await raceAbort(
+                    Promise.resolve().then(() => fn(attempt)),
+                    signal
+                );
+            } catch (error) {
+                if (signal.aborted) throw abortReason(signal);
+                if (attempt > retry.retries) throw error;
+                if (retry.shouldRetry && !retry.shouldRetry(error, attempt)) throw error;
+                await sleep(delay, signal);
+                delay = Math.min(delay * retry.factor, retry.maxDelay);
+            }
         }
-        return this.runFactory(key, factory, opt, stale, refresh, controller);
+    }
+
+    private mayCache<T>(value: T, shouldCache: ((value: T) => boolean) | undefined): boolean {
+        if (!shouldCache) return true;
+        try {
+            return shouldCache(value) !== false;
+        } catch (error) {
+            this.handleError(toError(error), "set");
+            return false;
+        }
     }
 
     private async runFactory<T>(
-        key: string,
+        guard: WriteGuard,
         factory: CacheFactory<T>,
         opt: GetOrSetOptions<T> | undefined,
         stale: T | undefined,
         refresh: boolean,
         controller: AbortController
     ): Promise<T> {
-        const signal = controller.signal;
-        const retry = normalizeRetry(opt?.retry);
-        const timeout = optionalDuration(opt?.timeout);
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        if (timeout !== undefined) {
-            timer = setTimeout(
-                () =>
-                    controller.abort(
-                        new TimeoutError(`getOrSet("${key}") timed out after ${timeout}ms`)
-                    ),
-                timeout
-            );
-            unref(timer);
+        const { key } = guard;
+        const { signal } = controller;
+        const value = await this.retrying(opt?.retry, signal, (attempt) =>
+            factory({ key, signal, attempt, stale })
+        );
+        if (this.mayCache(value, opt?.shouldCache)) {
+            const setOptions = pickSetOptions(opt);
+            if (refresh && opt?.ttlOnRevalidate !== undefined) setOptions.ttl = opt.ttlOnRevalidate;
+            // Periodic cleanup must not delete what `maxStale` promises to serve.
+            if (
+                opt?.maxStale !== undefined &&
+                setOptions.keepStale === undefined &&
+                (opt.staleWhileRevalidate || opt.fallbackToStale)
+            ) {
+                setOptions.keepStale = opt.maxStale;
+            }
+            // A caching failure (quota, validation…) is reported via onError but
+            // must not lose a value we already computed.
+            await this.setGuarded(guard, value, setOptions).catch(() => undefined);
         }
+        return value;
+    }
+
+    /**
+     * Cache-aside for many keys: cached values are read in one transaction and the
+     * missing ones are loaded with ONE `loader(missingKeys)` call and stored in one
+     * transaction. Shares in-progress work with `getOrSet` per key. Keys the loader
+     * leaves out are absent from the result.
+     */
+    async getOrSetMany<T>(
+        keys: readonly string[],
+        loader: ManyLoader<T>,
+        opt?: GetOrSetManyOptions<T>
+    ): Promise<Map<string, T>> {
+        const started = perfNow();
+        let ok = false;
         try {
-            let delay = retry.delay;
-            for (let attempt = 1; ; attempt++) {
-                if (signal.aborted) throw abortReason(signal);
-                try {
-                    const value = await raceAbort(
-                        Promise.resolve().then(() => factory({ key, signal, attempt, stale })),
-                        signal
+            const unique = [...new Set(keys)];
+            for (const key of unique) this.validKey(key);
+            await this.ensureIndex();
+            const found = new Map<string, T>();
+            const forced = opt?.forceRefresh === true;
+            if (!forced) {
+                const prefetch = await this.prefetch(unique);
+                const schema = opt?.schema as StandardSchemaV1<unknown, unknown> | undefined;
+                const lookups = await Promise.all(
+                    unique.map((key) => this.settledLookup(key, { schema, prefetch }))
+                );
+                lookups.forEach((r, i) => {
+                    if (r.hit) found.set(unique[i] as string, r.value as T);
+                });
+            }
+            if (opt?.signal?.aborted) throw abortReason(opt.signal);
+
+            const waits: Array<Promise<unknown>> = [];
+            const own: WriteGuard[] = [];
+            for (const key of unique) {
+                if (found.has(key)) continue;
+                const joined = this.joinable(key, forced);
+                if (joined) {
+                    joined.group.background = false;
+                    waits.push(
+                        this.waitFor(joined, opt?.signal).then((value) => {
+                            if (value !== undefined) found.set(key, value as T);
+                        })
                     );
-                    const setOptions = pickSetOptions(opt);
-                    if (refresh && opt?.ttlOnRevalidate !== undefined)
-                        setOptions.ttl = opt.ttlOnRevalidate;
-                    // A caching failure (quota, validation…) is reported via onError but
-                    // must not lose a value we already computed.
-                    await this.set(key, value, setOptions).catch(() => undefined);
-                    return value;
-                } catch (error) {
-                    if (signal.aborted) throw abortReason(signal);
-                    if (attempt > retry.retries) throw error;
-                    if (retry.shouldRetry && !retry.shouldRetry(error, attempt)) throw error;
-                    await sleep(delay, signal);
-                    delay = Math.min(delay * retry.factor, retry.maxDelay);
+                } else {
+                    own.push(this.openGuard(key, opt?.tags));
                 }
             }
+            if (own.length) {
+                const group: FlightGroup = {
+                    controller: new AbortController(),
+                    waiters: 0,
+                    background: false,
+                };
+                const loading = this.loadMany(own, loader, opt, group.controller);
+                for (const guard of own) {
+                    const value = loading.then((loaded) => loaded.get(guard.key));
+                    this.addFlight(guard, group, forced, value);
+                }
+                waits.push(
+                    this.waitFor({ promise: loading, group }, opt?.signal).then((loaded) => {
+                        for (const [key, value] of loaded as Map<string, T>) found.set(key, value);
+                    })
+                );
+            }
+            await Promise.all(waits);
+            ok = true;
+            // In the order the keys were asked for.
+            return new Map(
+                unique.filter((k) => found.has(k)).map((k): [string, T] => [k, found.get(k) as T])
+            );
         } finally {
-            if (timer !== undefined) clearTimeout(timer);
+            this.track("getOrSetMany", started, ok);
         }
+    }
+
+    private async loadMany<T>(
+        guards: readonly WriteGuard[],
+        loader: ManyLoader<T>,
+        opt: GetOrSetManyOptions<T> | undefined,
+        controller: AbortController
+    ): Promise<Map<string, T>> {
+        const keys = guards.map((g) => g.key);
+        return this.withTimeout("getOrSetMany", opt?.timeout, controller, async () => {
+            const { signal } = controller;
+            const loaded = loadedByKey(
+                keys,
+                await this.retrying(opt?.retry, signal, (attempt) =>
+                    loader([...keys], { signal, attempt })
+                )
+            );
+            const options = pickSetOptions(opt);
+            const writes = guards
+                .filter(
+                    (g) =>
+                        loaded.has(g.key) && this.mayCache(loaded.get(g.key) as T, opt?.shouldCache)
+                )
+                .map((guard) => ({
+                    key: guard.key,
+                    value: loaded.get(guard.key),
+                    options: { ...options },
+                    guard,
+                }));
+            await this.writeMany(writes).catch(() => undefined); // reported via onError
+            return loaded;
+        });
     }
 
     // ==============================
@@ -1535,7 +2005,12 @@ export class CacheEngine {
             ttlMs = ttl === undefined ? m.ttl : parseDuration(ttl);
             expiresAt = ttlMs === undefined ? (m.expiresAt ?? null) : nowMs + ttlMs;
         }
-        await this.storage.write(this.ns, [{ type: "touch", key, lastAccessed: nowMs, expiresAt }]);
+        // A sliding expiry recorded by an earlier read must not undo this one.
+        const pending = this.pendingAccess.get(key);
+        if (pending) delete pending.expiresAt;
+        await this.storage.write(this.ns, [
+            { type: "touch", key, lastAccessed: nowMs, expiresAt, ttl: ttlMs },
+        ]);
         m.expiresAt = expiresAt ?? undefined;
         if (ttlMs !== undefined) m.ttl = ttlMs;
         m.lastAccessed = nowMs;
@@ -1563,21 +2038,24 @@ export class CacheEngine {
                 await this.remove(key);
                 return undefined;
             }
-            let setOptions: CacheSetOptions | undefined = options
-                ? pickSetOptions(options)
-                : undefined;
-            if (!setOptions && current) {
-                const m = this.meta.get(key);
-                setOptions = compact({
-                    ttl: current.info.ttlRemaining ?? undefined,
-                    tags: current.info.tags.length ? current.info.tags : undefined,
-                    priority: current.info.priority,
-                    metadata: current.info.metadata,
-                    encrypt: current.info.isEncrypted || undefined,
-                    encode: m?.isEncoded || undefined,
-                });
+            if (options || !current) {
+                await this.set(key, next, options && pickSetOptions(options));
+                return next;
             }
-            await this.set(key, next, setOptions);
+            const { info } = current;
+            const m = this.meta.get(key);
+            const kept: CacheSetOptions = compact({
+                tags: info.tags.length ? info.tags : undefined,
+                priority: info.priority,
+                metadata: info.metadata,
+                encrypt: info.isEncrypted || undefined,
+                encode: m?.isEncoded || undefined,
+                keepStale: m?.keepStale,
+            });
+            await this.store(key, next, kept, undefined, {
+                expiresAt: info.expiresAt,
+                ttl: m?.ttl,
+            });
             return next;
         };
         const crossTab = options?.crossTab ?? this.cfg.singleFlightCrossTab;
@@ -1626,6 +2104,8 @@ export class CacheEngine {
     /** Delete entries carrying ANY of the tags (one transaction). */
     async invalidateByTags(tags: readonly string[]): Promise<number> {
         await this.ensureIndex();
+        // Values still being computed under these tags are not indexed yet.
+        this.outdateWhere((guard) => guard.tags.some((tag) => tags.includes(tag)));
         const keys = new Set<string>();
         for (const tag of tags) for (const key of this.tagIndex.get(tag) ?? []) keys.add(key);
         if (keys.size === 0) return 0;
@@ -1635,6 +2115,7 @@ export class CacheEngine {
     /** Delete every key matching a RegExp or containing a substring. */
     async invalidateByPattern(pattern: RegExp | string): Promise<number> {
         const keys = await this.keys(pattern);
+        this.outdateWhere((guard) => matchesPattern(guard.key, pattern));
         if (keys.length === 0) return 0;
         return (await this.deleteKeys(keys, true)).length;
     }
@@ -1667,14 +2148,12 @@ export class CacheEngine {
                 keyId = result.keyId;
             }
             const nowMs = Date.now();
-            const ttl = this.resolveTTL(options.ttl, options.ttlJitter);
             const meta: StoredMeta = compact({
                 size: bytes.byteLength,
                 createdAt: nowMs,
                 lastAccessed: nowMs,
                 accessCount: 0,
-                expiresAt: ttl === undefined ? undefined : nowMs + ttl,
-                ttl,
+                ...this.lifetimeOf(blob, options, nowMs),
                 priority: options.priority,
                 tags: options.tags?.length ? [...new Set(options.tags)] : undefined,
                 metadata: options.metadata,
@@ -1685,7 +2164,7 @@ export class CacheEngine {
                 kind: "blob" as const,
                 mimeType: blob.type || undefined,
             });
-            await this.commit(key, blob, { meta, payload: bytes }, options, undefined);
+            await this.commit({ key, value: blob, options, record: { meta, payload: bytes } });
             ok = true;
         } catch (error) {
             this.handleError(toError(error), "set");
@@ -1711,102 +2190,47 @@ export class CacheEngine {
      * `beforeSet` / `afterSet` hooks run for every item.
      */
     async batchSet<T>(items: BatchSetItem<T>[]): Promise<BatchResult<T>[]> {
-        const started = perfNow();
         await this.ensureIndex();
-        type Prepared = {
-            item: BatchSetItem<T>;
-            options: CacheSetOptions;
-            record?: StoredRecord;
-            rawSize?: number;
-            error?: Error;
-        };
-        const prepared: Prepared[] = [];
-        for (const item of items) {
-            const options: CacheSetOptions = { ...item.options };
-            try {
-                this.validKey(item.key);
-                if (!(await this.runBeforeSet(item.key, item.value, options))) {
-                    prepared.push({
-                        item,
-                        options,
-                        error: new CacheError("Rejected by a plugin", "PLUGIN_REJECTED"),
-                    });
-                    continue;
-                }
-                const built = await this.buildRecord(item.value, options);
-                prepared.push({ item, options, record: built.record, rawSize: built.rawSize });
-            } catch (error) {
-                prepared.push({ item, options, error: toError(error) });
-            }
-        }
-
-        // Last write wins for duplicate keys in one batch.
-        const writable = prepared.filter(
-            (p): p is Prepared & { record: StoredRecord } => !!p.record
+        const prepared = items.map(
+            (item): PreparedWrite => ({
+                key: item.key,
+                value: item.value,
+                options: { ...item.options },
+            })
         );
-        if (writable.length) {
-            try {
-                await this.persist(
-                    writable.map((p) => ({
-                        type: "put" as const,
-                        key: p.item.key,
-                        meta: p.record.meta,
-                        payload: p.record.payload,
-                    })),
-                    new Set(writable.map((p) => p.item.key))
-                );
-            } catch (error) {
-                this.handleError(toError(error), "set");
-                this.track("batchSet", started, false);
-                throw error;
-            }
-            for (const p of writable) {
-                this.pendingAccess.delete(p.item.key);
-                const m = this.indexPut(p.item.key, p.record.meta);
-                if (this.memory && p.rawSize !== undefined) {
-                    this.memory.set(p.item.key, p.item.value, p.rawSize, m.expiresAt);
-                }
-                if (this.cfg.enableStats) this.stats.sets++;
-            }
-            await this.enforceBudgets().catch((err) => this.handleError(toError(err), "evict"));
-            this.refreshCountStats();
-            for (const p of writable) {
-                try {
-                    for (const plugin of this.plugins) {
-                        if (plugin.afterSet) {
-                            await plugin.afterSet(
-                                p.item.key,
-                                p.item.value,
-                                this.entryView(
-                                    { ...p.record.meta, key: p.item.key },
-                                    p.record.payload
-                                ),
-                                p.options
-                            );
-                        }
-                    }
-                } catch (error) {
-                    this.handleError(toError(error), "set");
-                }
-                this.emit("set", {
-                    event: "set",
-                    key: p.item.key,
-                    value: p.item.value,
-                    timestamp: Date.now(),
-                });
-                p.options.onSet?.(p.item.key, p.item.value);
-            }
-            this.broadcast(
-                "set",
-                writable.map((p) => p.item.key)
-            );
-        }
-        this.track("batchSet", started, true);
+        await this.writeMany(prepared);
         return prepared.map((p) =>
-            p.record
-                ? { key: p.item.key, value: p.item.value, success: true }
-                : { key: p.item.key, value: null, success: false, error: p.error as Error }
+            p.error
+                ? { key: p.key, value: null, success: false, error: p.error }
+                : { key: p.key, value: p.value as T, success: true }
         );
+    }
+
+    /** Encode and store many values in one transaction; per-item failures set `error`. */
+    private async writeMany(items: PreparedWrite[]): Promise<void> {
+        const started = perfNow();
+        let ok = false;
+        try {
+            for (const item of items) {
+                try {
+                    this.validKey(item.key);
+                    if (!(await this.runBeforeSet(item.key, item.value, item.options))) {
+                        item.error = new CacheError("Rejected by a plugin", "PLUGIN_REJECTED");
+                        continue;
+                    }
+                    Object.assign(item, await this.buildRecord(item.value, item.options));
+                } catch (error) {
+                    item.error = toError(error);
+                }
+            }
+            await this.commitAll(items);
+            ok = true;
+        } catch (error) {
+            this.handleError(toError(error), "set");
+            throw error;
+        } finally {
+            this.track("batchSet", started, ok);
+        }
     }
 
     /** Read many keys; storage is read in ONE transaction. */
@@ -2239,20 +2663,24 @@ export class CacheEngine {
             );
             candidates = candidates.filter((c) => !existing.has(c.key) && !this.meta.has(c.key));
         }
+        candidates = candidates.filter((c) => {
+            const oversized = this.isOversized(c.record.meta);
+            if (oversized) this.handleError(this.oversizedError(c.key, c.record.meta), "import");
+            return !oversized;
+        });
         for (let i = 0; i < candidates.length; i += 200) {
             const chunk = candidates.slice(i, i + 200);
-            await this.persist(
-                chunk.map((c) => ({
-                    type: "put" as const,
-                    key: c.key,
-                    meta: c.record.meta,
-                    payload: c.record.payload,
-                })),
-                new Set(chunk.map((c) => c.key))
-            );
-            for (const c of chunk) {
-                this.memory?.delete(c.key);
-                this.indexPut(c.key, c.record.meta);
+            this.outdate(chunk.map((c) => c.key));
+            const puts = chunk.map((c) => ({ ...c, guard: this.openGuard(c.key) }));
+            try {
+                await this.persist(puts);
+                for (const { key, record, guard } of puts) {
+                    if (!guard.live) continue;
+                    this.memory?.delete(key);
+                    this.indexPut(key, record.meta);
+                }
+            } finally {
+                for (const { guard } of puts) this.closeGuard(guard);
             }
         }
         await this.enforceBudgets().catch((err) => this.handleError(toError(err), "evict"));
@@ -2290,6 +2718,8 @@ export class CacheEngine {
      * namespace with it (≤0.5 entries included). The previous key stays usable for
      * decryption in this engine; after rotating, put `newKey` in `encryptionKey`
      * (and the old one in `decryptionKeys` until other namespaces are rotated).
+     * Entries no configured key can read are reported via `onError` and left as they
+     * are; entries written while rotating are never overwritten.
      * Returns the number of re-encrypted entries.
      */
     async rotateKey(newKey: string | CryptoKey): Promise<number> {
@@ -2304,19 +2734,45 @@ export class CacheEngine {
         for (let i = 0; i < keys.length; i += 100) {
             const chunk = keys.slice(i, i + 100);
             const raw = await this.storage.get(this.ns, chunk);
-            const ops: WriteOp[] = [];
-            for (const [key, record] of raw) {
-                const re = await this.encryptRecord(await this.decryptRecord(record));
-                // Keep the inner flags: decryptRecord/encryptRecord only swap the outer layer.
-                re.meta.isCompressed = record.meta.isCompressed;
-                ops.push({ type: "put", key, meta: re.meta, payload: re.payload });
+            const puts: Array<{ key: string; record: StoredRecord; guard: WriteGuard }> = [];
+            try {
+                for (const [key, record] of raw) {
+                    // Dies as soon as this engine writes or removes the key.
+                    const guard = this.openGuard(key);
+                    if (this.meta.get(key)?.createdAt !== record.meta.createdAt) guard.live = false;
+                    try {
+                        const re = await this.encryptRecord(await this.decryptRecord(record));
+                        // decryptRecord/encryptRecord only swap the outer layer.
+                        re.meta.isCompressed = record.meta.isCompressed;
+                        puts.push({ key, record: re, guard });
+                    } catch (error) {
+                        this.closeGuard(guard);
+                        this.handleError(toError(error), "rotateKey");
+                    }
+                }
+                // Another tab may have written meanwhile: keep its version.
+                const now = await this.storage.getMeta(
+                    this.ns,
+                    puts.map((p) => p.key)
+                );
+                for (const { key, guard } of puts) {
+                    const before = raw.get(key)?.meta;
+                    const after = now.get(key);
+                    if (after?.createdAt !== before?.createdAt || after?.keyId !== before?.keyId)
+                        guard.live = false;
+                }
+                await this.persist(puts);
+                const done = puts.filter((p) => p.guard.live);
+                for (const { key, record } of done) this.indexPut(key, record.meta);
+                rotated += done.length;
+                if (done.length)
+                    this.broadcast(
+                        "set",
+                        done.map((p) => p.key)
+                    );
+            } finally {
+                for (const { guard } of puts) this.closeGuard(guard);
             }
-            await this.persist(ops, new Set(chunk));
-            for (const op of ops) {
-                if (op.type === "put") this.indexPut(op.key, op.meta);
-            }
-            rotated += ops.length;
-            this.broadcast("set", chunk);
         }
         return rotated;
     }
@@ -2377,8 +2833,11 @@ export class CacheEngine {
         return { size, count: metas.length, metas };
     }
 
-    /** Enforce size, entry-count and tag budgets. */
-    private async enforceBudgets(): Promise<void> {
+    /**
+     * Enforce size, entry-count and tag budgets. `fresh` keys were just written: they go
+     * last whatever the policy says (LFU would otherwise always drop the newcomer).
+     */
+    private async enforceBudgets(fresh: ReadonlySet<string> = new Set()): Promise<void> {
         const sizeOver = this.currentSize > this.cfg.maxSize;
         const countOver = this.meta.size > this.cfg.maxEntries;
         const tagOver = this.cfg.tagQuotas.some(([tag, q]) => {
@@ -2395,24 +2854,46 @@ export class CacheEngine {
         const choose = (m: CacheEntryMeta): void => {
             if (this.meta.has(m.key)) chosen.add(m.key);
         };
+        const freshLast = (from: CacheEntryMeta[]): CacheEntryMeta[] => {
+            const ranked = rankFor(this.policy, from);
+            if (fresh.size === 0) return ranked;
+            return [
+                ...ranked.filter((m) => !fresh.has(m.key)),
+                ...ranked.filter((m) => fresh.has(m.key)),
+            ];
+        };
 
         if (sizeOver) {
             const target = this.cfg.maxSize * this.cfg.evictionTarget;
-            for (const key of this.policy.shouldEvict(metas, target, this.currentSize)) {
-                const m = this.meta.get(key);
-                if (m) choose(m);
-            }
+            const evict = (from: CacheEntryMeta[], size: number): void => {
+                for (const key of this.policy.shouldEvict(from, target, size)) {
+                    const m = this.meta.get(key);
+                    if (m) choose(m);
+                }
+            };
+            evict(
+                metas.filter((m) => !fresh.has(m.key)),
+                this.currentSize
+            );
+            let left = this.currentSize;
+            for (const key of chosen) left -= this.meta.get(key)?.size ?? 0;
+            // The new entries alone are over budget (a big batch).
+            if (fresh.size && left > this.cfg.maxSize)
+                evict(
+                    metas.filter((m) => fresh.has(m.key)),
+                    left
+                );
         }
         if (countOver) {
-            const targetCount = Math.min(
-                Math.floor(this.cfg.maxEntries * this.cfg.evictionTarget),
-                this.cfg.maxEntries
-            );
+            const targetCount = Math.floor(this.cfg.maxEntries * this.cfg.evictionTarget);
             let need = this.meta.size - chosen.size - targetCount;
             if (need > 0) {
-                for (const m of rankFor(this.policy, metas)) {
+                for (const m of freshLast(metas)) {
                     if (need <= 0) break;
                     if (chosen.has(m.key)) continue;
+                    // Stop at the budget rather than drop new entries for headroom.
+                    if (fresh.has(m.key) && this.meta.size - chosen.size <= this.cfg.maxEntries)
+                        break;
                     choose(m);
                     need--;
                 }
@@ -2422,7 +2903,7 @@ export class CacheEngine {
             const usage = this.tagUsage(tag, chosen);
             let { size, count } = usage;
             if (size <= quota.maxSize && count <= quota.maxEntries) continue;
-            for (const m of rankFor(this.policy, usage.metas)) {
+            for (const m of freshLast(usage.metas)) {
                 if (size <= quota.maxSize && count <= quota.maxEntries) break;
                 choose(m);
                 size -= m.size;
@@ -2459,6 +2940,7 @@ export class CacheEngine {
             this.ns,
             keys.map((key) => ({ type: "delete", key }))
         );
+        await this.dropLegacy(keys);
         for (const key of keys) {
             if (this.forget(key) && this.cfg.enableStats) this.stats.evictions++;
         }
@@ -2483,7 +2965,7 @@ export class CacheEngine {
         await this.ensureIndex();
         const nowMs = Date.now();
         const candidates = Array.from(this.meta.values())
-            .filter((m) => isExpired(m.expiresAt, nowMs))
+            .filter((m) => isExpired(m.expiresAt, nowMs) && !isRetained(m, nowMs))
             .map((m) => m.key);
         if (candidates.length === 0) return 0;
         return (await this.expireKeys(candidates)).length;
@@ -2750,16 +3232,23 @@ export class CacheEngine {
         // The channel is shared by every store and namespace of one database.
         if ((message.store ?? "cache") !== this.cfg.storeName) return;
         if ((message.namespace ?? "") !== this.ns) return;
+        const keys = message.key !== undefined ? [message.key] : (message.keys ?? []);
+        // What this tab is still computing predates the invalidation in the other one.
+        if (message.type === "clear") this.outdateWhere(() => true);
+        else if (message.type === "delete") this.outdate(keys);
         if (!this.indexReady) return; // nothing loaded yet — hydration will read fresh state
 
         try {
             await this.indexReady;
-            const keys = message.key !== undefined ? [message.key] : (message.keys ?? []);
             switch (message.type) {
                 case "set": {
                     for (const key of keys) this.memory?.delete(key);
+                    const before = keys.map((key) => this.meta.get(key));
                     const metas = await this.storage.getMeta(this.ns, keys);
-                    for (const key of keys) {
+                    for (const [i, key] of keys.entries()) {
+                        // Written here while we were reading: our index is newer.
+                        if (this.meta.get(key) !== before[i]) continue;
+                        this.memory?.delete(key);
                         const stored = metas.get(key);
                         if (stored) this.indexPut(key, stored);
                         else this.forget(key);
@@ -2883,9 +3372,10 @@ export class CacheEngine {
         this.resetIndex();
         this.memory?.clear();
         for (const flight of this.inflight.values()) {
-            flight.controller.abort(new CacheError("Cache engine destroyed", "DESTROYED"));
+            flight.group.controller.abort(new CacheError("Cache engine destroyed", "DESTROYED"));
         }
         this.inflight.clear();
+        this.guards.clear();
         this.revalidating.clear();
         this.indexReady = null;
         unregisterEngine(this);

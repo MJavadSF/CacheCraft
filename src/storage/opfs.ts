@@ -295,6 +295,7 @@ export class OPFSAdapter implements StorageAdapter {
                         if (op.accessDelta) meta.accessCount += op.accessDelta;
                         if (op.expiresAt === null) delete meta.expiresAt;
                         else if (op.expiresAt !== undefined) meta.expiresAt = op.expiresAt;
+                        if (op.ttl !== undefined) meta.ttl = op.ttl;
                         await this.writeFile(dir, `${hash}.m`, JSON.stringify(file));
                         break;
                     }

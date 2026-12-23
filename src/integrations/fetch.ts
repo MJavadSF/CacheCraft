@@ -1,4 +1,5 @@
-import type { CacheEngine } from "../cache-engine";
+import { bytesToBase64 } from "../base64";
+import type { CacheEngine, WriteGuard } from "../cache-engine";
 import { optionalDuration } from "../duration";
 import { TimeoutError } from "../errors";
 import type { Duration } from "../types";
@@ -10,9 +11,12 @@ import type { Duration } from "../types";
 //   const res = await cachedFetch(cache, url, init, { strategy: "stale-while-revalidate", ttl: "5m" });
 //
 // • "http" (default) honours Cache-Control (max-age, no-store, no-cache), Expires,
-//   ETag / Last-Modified (conditional requests, 304 refreshes the entry).
+//   stale-while-revalidate, stale-if-error, and ETag / Last-Modified (conditional
+//   requests, 304 refreshes the entry).
+// • `Vary` is honoured: a response is only reused for requests with the same values.
 // • Concurrent requests for the same key share one network request.
-// • Only GET/HEAD are cached. Bodies are buffered (needed to store them).
+// • Only GET/HEAD are cached, never partial content (Range requests go straight to the
+//   network). Bodies are buffered (needed to store them).
 // • Responses carry `x-cachecraft-cache: HIT | MISS | STALE | REVALIDATED | BYPASS`.
 // ==============================
 
@@ -32,7 +36,13 @@ export type CachedFetchOptions = {
     key?: string | ((request: Request) => string);
     /** Request headers whose values are part of the key (e.g. `["accept-language"]`). */
     varyHeaders?: string[];
-    /** Which responses may be stored. Default: `response.ok`. */
+    /**
+     * Reuse a response even when the request headers named by its `Vary` differ.
+     * Default: false. (Cross-origin, `Vary` is only visible to scripts when the server
+     * exposes it; use `varyHeaders` there.)
+     */
+    ignoreVary?: boolean;
+    /** Which responses may be stored. Default: `response.ok`. A 206 never is. */
     cacheable?: (response: Response) => boolean;
     /** network-first: fall back to the cache after this long. */
     networkTimeout?: Duration;
@@ -50,6 +60,8 @@ type StoredResponse = {
     headers: Array<[string, string]>;
     body: Uint8Array | null;
     storedAt: number;
+    /** Fingerprint of the request headers named by the response's `Vary`. */
+    vary?: string;
 };
 
 type CacheStatus = "HIT" | "MISS" | "STALE" | "REVALIDATED" | "BYPASS";
@@ -106,6 +118,57 @@ function directives(cacheControl: string | undefined): Map<string, string | true
     return out;
 }
 
+/** Header names in `Vary` (`undefined` for `*`: never reusable). */
+function varyNames(headers: Headers): string[] | undefined {
+    const names = (headers.get("vary") ?? "")
+        .split(",")
+        .map((name) => name.trim().toLowerCase())
+        .filter(Boolean)
+        .sort();
+    return names.includes("*") ? undefined : names;
+}
+
+/**
+ * Hash of the varying request headers. They may hold credentials, so the values
+ * themselves are never written to storage. `undefined` when hashing is unavailable.
+ */
+async function varyFingerprint(
+    names: readonly string[],
+    request: Request
+): Promise<string | undefined> {
+    if (names.length === 0) return "";
+    if (typeof crypto === "undefined" || !crypto.subtle) return undefined;
+    const text = JSON.stringify(names.map((name) => [name, request.headers.get(name)]));
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return bytesToBase64(new Uint8Array(digest));
+}
+
+async function matchesVary(stored: StoredResponse, request: Request): Promise<boolean> {
+    const names = varyNames(new Headers(stored.headers));
+    if (!names) return false;
+    return names.length === 0 || (await varyFingerprint(names, request)) === stored.vary;
+}
+
+/** A `delta-seconds` directive in ms. */
+function seconds(cc: Map<string, string | true>, name: string): number | undefined {
+    const value = cc.get(name);
+    return typeof value === "string" && /^\d+$/.test(value) ? Number(value) * 1000 : undefined;
+}
+
+const DAY = 86_400_000;
+
+/** How long an expired response stays useful (stale directives, revalidation). */
+function staleLifetime(stored: StoredResponse): number {
+    const cc = directives(header(stored, "cache-control"));
+    const revalidatable =
+        header(stored, "etag") !== undefined || header(stored, "last-modified") !== undefined;
+    return Math.max(
+        seconds(cc, "stale-while-revalidate") ?? 0,
+        seconds(cc, "stale-if-error") ?? 0,
+        revalidatable ? DAY : 0
+    );
+}
+
 /** Freshness lifetime from the headers, or `undefined` when the response must not be stored. */
 export function freshnessFromHeaders(stored: StoredResponse, now = Date.now()): number | undefined {
     const cc = directives(header(stored, "cache-control"));
@@ -113,8 +176,8 @@ export function freshnessFromHeaders(stored: StoredResponse, now = Date.now()): 
     const validators =
         header(stored, "etag") !== undefined || header(stored, "last-modified") !== undefined;
     if (cc.has("no-cache")) return validators ? 0 : undefined;
-    const maxAge = cc.get("max-age");
-    if (typeof maxAge === "string" && /^\d+$/.test(maxAge)) return Number(maxAge) * 1000;
+    const maxAge = seconds(cc, "max-age");
+    if (maxAge !== undefined) return maxAge;
     const expires = header(stored, "expires");
     if (expires !== undefined) {
         const at = Date.parse(expires);
@@ -124,12 +187,54 @@ export function freshnessFromHeaders(stored: StoredResponse, now = Date.now()): 
     const lastModified = Date.parse(header(stored, "last-modified") ?? "");
     if (!Number.isNaN(lastModified)) {
         // Heuristic freshness (RFC 9111 §4.2.2): 10 % of the age, at most a day.
-        return Math.min(Math.max(now - lastModified, 0) * 0.1, 86_400_000);
+        return Math.min(Math.max(now - lastModified, 0) * 0.1, DAY);
     }
     return validators ? 0 : undefined;
 }
 
-const inflight = new WeakMap<CacheEngine, Map<string, Promise<StoredResponse>>>();
+/** One network request, shared by every caller that asked for the same thing. */
+type NetworkRun = {
+    promise: Promise<StoredResponse>;
+    guard: WriteGuard;
+    controller: AbortController;
+    waiters: number;
+    /** A background refresh runs to completion whatever its callers do. */
+    background: boolean;
+};
+
+const inflight = new WeakMap<CacheEngine, Map<string, NetworkRun>>();
+
+/** Follow a run until `signal` aborts; the request itself stops when nobody is left. */
+function follow(run: NetworkRun, signal: AbortSignal): Promise<StoredResponse> {
+    run.waiters++;
+    return new Promise((resolve, reject) => {
+        const onAbort = (): void => {
+            leave();
+            const reason = signal.reason ?? new DOMException("Aborted", "AbortError");
+            if (run.waiters <= 0 && !run.background) run.controller.abort(reason);
+            reject(reason);
+        };
+        const leave = (): void => {
+            run.waiters--;
+            signal.removeEventListener("abort", onAbort);
+        };
+        if (signal.aborted) {
+            onAbort();
+            return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+        run.promise.then(
+            (value) => {
+                leave();
+                resolve(value);
+            },
+            (error) => {
+                leave();
+                reject(error);
+            }
+        );
+    });
+}
 
 function keyFor(request: Request, options: CachedFetchOptions): string {
     if (typeof options.key === "function") return options.key(request);
@@ -164,38 +269,79 @@ export async function cachedFetch(
     const request = new Request(input, init);
     const doFetch = options.fetch ?? fetch;
     const strategy = options.strategy ?? "http";
-    const cacheableMethod = request.method === "GET" || request.method === "HEAD";
-
-    if (!cacheableMethod || strategy === "network-only") {
-        const response = await doFetch(request);
-        if (!cacheableMethod) return response;
-        const stored = await toStored(response);
-        await store(engine, keyFor(request, options), stored, options);
-        return toResponse(stored, "MISS");
-    }
+    const cacheable =
+        (request.method === "GET" || request.method === "HEAD") && !request.headers.has("range");
+    if (!cacheable) return doFetch(request);
 
     const key = keyFor(request, options);
-    const cached = await engine
+    const { signal } = request;
+
+    /** Store a network response if it may be stored. */
+    const save = async (
+        guard: WriteGuard,
+        response: Pick<Response, "status" | "headers">,
+        stored: StoredResponse,
+        allowed: boolean
+    ): Promise<void> => {
+        if (!allowed || response.status === 206) return;
+        const names = varyNames(new Headers(stored.headers));
+        if (!options.ignoreVary) {
+            const vary = names && (await varyFingerprint(names, request));
+            if (vary === undefined) return;
+            if (vary) stored.vary = vary;
+        }
+        await store(engine, guard, stored, options);
+    };
+    const mayStore = (response: Response): boolean =>
+        options.cacheable ? options.cacheable(response) : response.ok;
+
+    if (strategy === "network-only") {
+        const guard = engine.openGuard(key, options.tags);
+        try {
+            const response = await doFetch(request);
+            const stored = await toStored(response);
+            await save(guard, response, stored, mayStore(response));
+            return toResponse(stored, "MISS");
+        } finally {
+            engine.closeGuard(guard);
+        }
+    }
+
+    let cached = await engine
         .getWithMeta<StoredResponse>(key, { allowStale: true })
         .catch(() => null);
+    // Another user's / language's response: neither served nor revalidated.
+    if (cached && !options.ignoreVary && !(await matchesVary(cached.value, request))) cached = null;
     const fresh = cached !== null && !cached.info.stale;
 
-    const network = (conditional: StoredResponse | undefined): Promise<StoredResponse> => {
-        let pending = inflight.get(engine);
-        if (!pending) {
-            pending = new Map();
-            inflight.set(engine, pending);
+    const startNetwork = (conditional: StoredResponse | undefined): NetworkRun => {
+        let runs = inflight.get(engine);
+        if (!runs) {
+            runs = new Map();
+            inflight.set(engine, runs);
         }
-        const existing = pending.get(key);
-        if (existing) return existing;
-        const promise = (async () => {
-            const req = request.clone();
-            const headers = new Headers(req.headers);
+        const pending = runs;
+        // Only identical requests share a response: headers may select another one.
+        const headerList: Array<[string, string]> = [];
+        request.headers.forEach((value, name) => {
+            headerList.push([name, value]);
+        });
+        const id = JSON.stringify([key, request.url, headerList]);
+        const existing = pending.get(id);
+        // Not a run that was invalidated (cache cleared) or aborted meanwhile.
+        if (existing?.guard.live && !existing.controller.signal.aborted) return existing;
+
+        const guard = engine.openGuard(key, options.tags);
+        const controller = new AbortController();
+        const load = async (): Promise<StoredResponse> => {
+            const headers = new Headers(request.headers);
             const etag = conditional && header(conditional, "etag");
             const lastModified = conditional && header(conditional, "last-modified");
             if (etag) headers.set("if-none-match", etag);
             if (lastModified) headers.set("if-modified-since", lastModified);
-            const response = await doFetch(new Request(req, { headers }));
+            const response = await doFetch(
+                new Request(request.clone(), { headers, signal: controller.signal })
+            );
             if (response.status === 304 && conditional) {
                 // Not modified: refresh headers/lifetime of the cached copy.
                 const refreshed: StoredResponse = { ...conditional, storedAt: Date.now() };
@@ -209,16 +355,31 @@ export async function cachedFetch(
                         refreshed.headers.push([name, value]);
                     }
                 }
-                await store(engine, key, refreshed, options);
+                await save(guard, response, refreshed, true);
                 return Object.assign(refreshed, { revalidated: true });
             }
             const stored = await toStored(response);
-            const storable = options.cacheable ? options.cacheable(response) : response.ok;
-            if (storable) await store(engine, key, stored, options);
+            await save(guard, response, stored, mayStore(response));
             return stored;
-        })().finally(() => pending?.delete(key));
-        pending.set(key, promise);
-        return promise;
+        };
+        const run: NetworkRun = {
+            guard,
+            controller,
+            waiters: 0,
+            background: false,
+            promise: load().finally(() => {
+                engine.closeGuard(guard);
+                if (pending.get(id) === run) pending.delete(id);
+            }),
+        };
+        run.promise.catch(() => undefined); // delivered to the followers
+        pending.set(id, run);
+        return run;
+    };
+    const network = (conditional: StoredResponse | undefined): Promise<StoredResponse> =>
+        follow(startNetwork(conditional), signal);
+    const refreshInBackground = (conditional: StoredResponse): void => {
+        startNetwork(conditional).background = true;
     };
 
     const fromNetwork = async (conditional?: StoredResponse): Promise<Response> => {
@@ -235,7 +396,7 @@ export async function cachedFetch(
         case "stale-while-revalidate":
             if (cached) {
                 // Background refresh; a failure keeps serving the stale copy.
-                if (!fresh) network(cached.value).catch(() => undefined);
+                if (!fresh) refreshInBackground(cached.value);
                 return toResponse(cached.value, fresh ? "HIT" : "STALE");
             }
             return fromNetwork();
@@ -247,7 +408,8 @@ export async function cachedFetch(
                     optionalDuration(options.networkTimeout)
                 );
             } catch (error) {
-                if (cached) return toResponse(cached.value, cached.info.stale ? "STALE" : "HIT");
+                if (cached && !signal.aborted)
+                    return toResponse(cached.value, cached.info.stale ? "STALE" : "HIT");
                 throw error;
             }
 
@@ -256,18 +418,30 @@ export async function cachedFetch(
             try {
                 return await fromNetwork(cached?.value);
             } catch (error) {
-                if (cached) return toResponse(cached.value, "STALE");
+                if (cached && !signal.aborted) return toResponse(cached.value, "STALE");
                 throw error;
             }
 
         default: {
             // "http"
-            if (cached && fresh) return toResponse(cached.value, "HIT");
+            if (!cached) return fromNetwork();
+            if (fresh) return toResponse(cached.value, "HIT");
+            const cc = directives(header(cached.value, "cache-control"));
+            const strict = cc.has("must-revalidate") || cc.has("no-cache");
+            const staleFor = Date.now() - (cached.info.expiresAt ?? 0);
+            if (!strict && staleFor < (seconds(cc, "stale-while-revalidate") ?? 0)) {
+                refreshInBackground(cached.value);
+                return toResponse(cached.value, "STALE");
+            }
             try {
-                return await fromNetwork(cached?.value);
+                const response = await fromNetwork(cached.value);
+                const failed = [500, 502, 503, 504].includes(response.status);
+                if (failed && !strict && staleFor < (seconds(cc, "stale-if-error") ?? 0))
+                    return toResponse(cached.value, "STALE");
+                return response;
             } catch (error) {
-                const cc = cached ? directives(header(cached.value, "cache-control")) : undefined;
-                if (cached && !cc?.has("must-revalidate")) return toResponse(cached.value, "STALE");
+                if (!signal.aborted && !cc.has("must-revalidate"))
+                    return toResponse(cached.value, "STALE");
                 throw error;
             }
         }
@@ -276,7 +450,7 @@ export async function cachedFetch(
 
 async function store(
     engine: CacheEngine,
-    key: string,
+    guard: WriteGuard,
     stored: StoredResponse,
     options: CachedFetchOptions
 ): Promise<void> {
@@ -284,8 +458,9 @@ async function store(
     const ttl = explicit ?? freshnessFromHeaders(stored);
     if (ttl === undefined) return; // no-store, or nothing to revalidate with
     await engine
-        .set(key, stored, {
+        .setGuarded(guard, stored, {
             ttl,
+            keepStale: staleLifetime(stored),
             ...(options.tags ? { tags: options.tags } : {}),
             ...(options.encrypt ? { encrypt: true } : {}),
             ...(options.priority !== undefined ? { priority: options.priority } : {}),

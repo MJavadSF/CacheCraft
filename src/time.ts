@@ -25,8 +25,7 @@ export function getTimeUntilExpiry(
     now: number = Date.now()
 ): number | null {
     if (expiresAt === undefined) return null;
-    const remaining = expiresAt - now;
-    return remaining > 0 ? remaining : 0;
+    return Math.max(expiresAt - now, 0);
 }
 
 /** `performance.now()` when available. */

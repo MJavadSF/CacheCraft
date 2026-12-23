@@ -2,6 +2,58 @@
 
 All notable changes to CacheCraft will be documented in this file.
 
+## [1.1.0] - 2026-12-23
+
+Upgrade recommended for everyone on 1.0.0: several fixes concern data that came back after being
+removed. No API was removed and stored data needs no migration.
+
+### Fixed — outdated or leaked data
+- **`clear()`, `remove()` and invalidations are final.** A `getOrSet` / `cachedFetch` / background
+  revalidation still running when its key (or tag, or everything) was invalidated — in this tab or
+  another — used to write the old value back, e.g. the previous user's data after a logout. The caller
+  still gets its value, but it is no longer stored. An explicit `set` wins over an older run too.
+- **`cachedFetch` honours `Vary`**: a response was served to requests with other header values (another
+  user's `Authorization`, another language). Values are stored as a SHA-256 fingerprint only.
+- **Memory tier**: a slow `get` could put the previous value back in memory after a newer `set`.
+- **`rotateKey()`** overwrote entries written while it was running, and stopped at the first entry it could
+  not decrypt. Such entries are now reported through `onError` and skipped.
+- **Data from ≤0.5** reappeared after `remove()`, `clear()`, expiry or eviction of its 1.x copy.
+- **React / Vue / Svelte**: `mutate()` was undone by an older request still in flight.
+
+### Fixed — behaviour
+- An entry larger than `maxSize` (or its tag quota) evicted the whole cache. It is now not stored;
+  `onError` receives an `ENTRY_TOO_LARGE` error.
+- `lfu`, `ttl` and `size` eviction could drop the entry that had just been written.
+- `forceRefresh` joined an older normal run and returned its outdated value.
+- `useSuspenseCache` showed the old value after an unmount and remount, and leaked its records.
+- `cachedFetch` stored `206` partial responses as complete ones (Range requests now bypass the cache),
+  `network-only` stored error responses, and one caller's abort failed every other caller.
+- `getOrSet({ timeout })` did not cover waiting for the cross-tab lock.
+- `maxStale` was cut short by the periodic cleanup, which deleted expired entries within a minute.
+- `touch()` did not persist the new TTL and could be undone by a pending sliding expiry; `update()`
+  shortened the original TTL and gave never-expiring entries the `defaultTTL`.
+- A throwing `onSet` / `afterSet` made `set()` fail although the value was stored, and hid the write from
+  other tabs. Such errors now go to `onError`.
+
+### Added
+- `getOrSetMany(keys, loader)`: loads all missing keys with one call and stores them in one transaction.
+- `storage: ["indexeddb", "memory"]`: fallback chain; the first backend that works is used.
+- `ttl: null` (never expires, whatever `defaultTTL` says) and `ttl: (value) => …`.
+- `shouldCache(value)` for `getOrSet` / `getOrSetMany`.
+- `keepStale`: keep an entry after its expiry for stale reads (set automatically from `maxStale`).
+- `cachedFetch`: `stale-while-revalidate` and `stale-if-error` directives, and the `ignoreVary` option.
+
+### Changed
+- The OPFS adapter is loaded on first use, so apps that don't use it don't download it.
+- `root.clear()` also deletes all remaining ≤0.5 data of the store: ≤0.5 root and namespaced keys cannot
+  be told apart.
+- Custom storage adapters may implement the optional `deleteLegacy()` and the `ttl` field of `touch`.
+
+### Tooling
+- TypeScript 7.1, Vitest 5.1, fast-check 5, happy-dom 21, latest GitHub Actions; `npm audit` is clean.
+- Releases are published from GitHub Actions with npm Trusted Publishing (no token).
+- CI runs on Node 22 and 24 (the build tools dropped Node 20). `engines` stays `>=20`.
+
 ## [1.0.0] - 2026-11-15
 
 ### 🎉 First stable release

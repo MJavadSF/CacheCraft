@@ -104,6 +104,12 @@ export function cacheStore<T>(
         }
     };
 
+    /** A write landed: an older request still in flight must not replace it. */
+    const settle = (data: T): void => {
+        request++;
+        state.set({ data, error: null, isLoading: false, isValidating: false });
+    };
+
     const state = createState<CacheStoreState<T>>(
         { data: fallbackData, error: null, isLoading: engine !== null, isValidating: false },
         () => {
@@ -111,8 +117,7 @@ export function cacheStore<T>(
             void load();
             const offs = [
                 engine.on("set", (e: CacheEventData) => {
-                    if (e.key === key && e.value !== undefined)
-                        state.set({ ...state.get(), data: e.value as T });
+                    if (e.key === key && e.value !== undefined) settle(e.value as T);
                 }),
                 engine.on("sync", (e: CacheEventData) => {
                     if (e.key === undefined || e.key === key) {
@@ -144,7 +149,7 @@ export function cacheStore<T>(
             const previous = state.get().data;
             const next =
                 typeof value === "function" ? (value as (c: T | undefined) => T)(previous) : value;
-            state.set({ ...state.get(), data: next });
+            settle(next);
             try {
                 await engine.set(key, next, getOrSetOptions as CacheSetOptions);
             } catch (err) {
