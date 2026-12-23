@@ -356,7 +356,44 @@ describe("cachedFetch: stale directives", () => {
     });
 });
 
+/**
+ * A storage whose operations take effect at once but report back late, in order — what a
+ * busy IndexedDB looks like to a tab while another tab writes.
+ */
+function laggy(dbName: string, delay: () => number): MemoryAdapter {
+    let last: Promise<unknown> = Promise.resolve();
+    return new Proxy(new MemoryAdapter(dbName), {
+        get(target, name) {
+            const member = Reflect.get(target, name);
+            if (typeof member !== "function") return member;
+            return (...args: unknown[]) => {
+                const result = member.apply(target, args);
+                const previous = last;
+                last = (async () => {
+                    await previous;
+                    await sleep(delay());
+                })();
+                return last.then(() => result);
+            };
+        },
+    });
+}
+
 describe("concurrency", () => {
+    it("another tab's write during our own set is not hidden by the memory tier", async () => {
+        const dbName = uniqueDb();
+        const a = makeCache({ dbName, storage: laggy(dbName, () => 30), memoryCache: true });
+        const b = makeCache({ dbName, storage: "memory" });
+        await Promise.all([a.ready(), b.ready()]);
+        const mine = a.set("k", "a");
+        await sleep(5);
+        await b.set("k", "b");
+        await mine;
+        await sleep(120);
+        expect(await b.get("k")).toBe("b");
+        expect(await a.get("k")).toBe("b");
+    });
+
     it("memory, index and storage agree after random concurrent work", async () => {
         let seed = 7;
         const random = (n: number) => {
@@ -366,8 +403,15 @@ describe("concurrency", () => {
         for (let round = 0; round < 15; round++) {
             const dbName = uniqueDb();
             const config = { dbName, encryptionKey: "k", kdfIterations: 1000 };
-            const a = makeCache({ ...config, memoryCache: true });
-            const b = makeCache({ ...config, memoryCache: true });
+            const open = () =>
+                makeCache({
+                    ...config,
+                    memoryCache: true,
+                    // Every other round: a storage with unpredictable latency.
+                    storage: round % 2 ? laggy(dbName, () => random(4)) : "memory",
+                });
+            const a = open();
+            const b = open();
             const jobs: Array<Promise<unknown>> = [];
             for (let i = 0; i < 80; i++) {
                 const cache = random(3) ? a : b;
@@ -388,8 +432,8 @@ describe("concurrency", () => {
                 if (random(3) === 0) await sleep(random(3));
             }
             await Promise.all(jobs);
-            await sleep(30);
-            const truth = makeCache(config);
+            await sleep(60);
+            const truth = makeCache({ ...config, storage: "memory" });
             for (const key of ["k0", "k1", "k2", "k3"]) {
                 const stored = await truth.peek(key);
                 expect(await a.get(key), `a ${key} round ${round}`).toEqual(stored);

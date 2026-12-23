@@ -14,7 +14,8 @@ removed. No API was removed and stored data needs no migration.
   still gets its value, but it is no longer stored. An explicit `set` wins over an older run too.
 - **`cachedFetch` honours `Vary`**: a response was served to requests with other header values (another
   user's `Authorization`, another language). Values are stored as a SHA-256 fingerprint only.
-- **Memory tier**: a slow `get` could put the previous value back in memory after a newer `set`.
+- **Memory tier**: a slow `get` or `getMany` could put the previous value back in memory after a newer
+  `set`, and a write by another tab at the same moment as our own could stay hidden behind it.
 - **`rotateKey()`** overwrote entries written while it was running, and stopped at the first entry it could
   not decrypt. Such entries are now reported through `onError` and skipped.
 - **Data from ≤0.5** reappeared after `remove()`, `clear()`, expiry or eviction of its 1.x copy.
