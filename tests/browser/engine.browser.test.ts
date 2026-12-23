@@ -185,3 +185,45 @@ describe("real browser", () => {
         devtools.destroy();
     });
 });
+
+describe("concurrent engines (real storage)", () => {
+    for (const storage of ["indexeddb", "opfs"] as const) {
+        it(`agree with ${storage} after random concurrent work`, async () => {
+            if (storage === "opfs" && !isOPFSSupported()) return;
+            let seed = 7;
+            const random = (max: number) => {
+                seed = (seed * 48271) % 2147483647;
+                return seed % max;
+            };
+            for (let round = 0; round < (storage === "opfs" ? 3 : 20); round++) {
+                const config = { dbName: db(), storage, encryptionKey: "k", kdfIterations: 1000 };
+                const a = make({ ...config, memoryCache: true });
+                const b = make({ ...config, memoryCache: true });
+                const jobs: Array<Promise<unknown>> = [];
+                for (let i = 0; i < 60; i++) {
+                    const cache = random(2) ? a : b;
+                    const key = `k${random(4)}`;
+                    const options = { encrypt: random(2) === 0, tags: [key] };
+                    const work = [
+                        () => cache.set(key, `set-${i}`.repeat(1 + random(400)), options),
+                        () => cache.getMany([key, "k0"]),
+                        () => cache.remove(key),
+                        () => cache.getOrSet(key, () => sleep(random(6)).then(() => i), options),
+                        () => cache.getOrSetMany([key, "k0"], (ks) => ks.map(() => i), options),
+                        () => (random(6) ? cache.touch(key, "1h") : cache.clear()),
+                    ][random(6)] as () => Promise<unknown>;
+                    jobs.push(work());
+                    if (random(3) === 0) await sleep(random(3));
+                }
+                await Promise.all(jobs);
+                await sleep(200);
+                const truth = make(config);
+                for (const key of ["k0", "k1", "k2", "k3"]) {
+                    const stored = await truth.peek(key);
+                    expect(await a.get(key), `a ${key} round ${round}`).toEqual(stored);
+                    expect(await b.get(key), `b ${key} round ${round}`).toEqual(stored);
+                }
+            }
+        }, 60_000);
+    }
+});

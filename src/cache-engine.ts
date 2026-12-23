@@ -129,7 +129,11 @@ type ResolvedConfig = {
     devtools: boolean;
 };
 
-type Prefetch = { keys: ReadonlySet<string>; records: ReadonlyMap<string, StoredRecord> };
+/** Records read ahead for a batch, with what it takes to tell whether they are still valid. */
+type Prefetch = {
+    records: ReadonlyMap<string, StoredRecord>;
+    seen: ReadonlyMap<string, { meta: CacheEntryMeta | undefined; guard: WriteGuard }>;
+};
 
 type LookupMode = {
     /** No plugins, stats, events, access updates or deletions. */
@@ -155,7 +159,13 @@ const MISS: Lookup = { hit: false };
  * explicitly writing the key kills the guard, and a dead guard's value is never stored:
  * a slow request cannot bring back data that was invalidated while it ran.
  */
-export type WriteGuard = { readonly key: string; readonly tags: readonly string[]; live: boolean };
+export type WriteGuard = {
+    readonly key: string;
+    readonly tags: readonly string[];
+    live: boolean;
+    /** Another tab changed the key meanwhile: only storage knows whose write came last. */
+    foreign: boolean;
+};
 
 /** Callers waiting on one factory run (shared by all keys of a `getOrSetMany` load). */
 type FlightGroup = { controller: AbortController; waiters: number; background: boolean };
@@ -715,7 +725,7 @@ export class CacheEngine {
 
     /** @internal Used by `getOrSet` and the integrations around slow work (network). */
     openGuard(key: string, tags: readonly string[] = []): WriteGuard {
-        const guard: WriteGuard = { key, tags, live: true };
+        const guard: WriteGuard = { key, tags, live: true, foreign: false };
         let set = this.guards.get(key);
         if (!set) {
             set = new Set();
@@ -751,6 +761,45 @@ export class CacheEngine {
         }
     }
 
+    /** Reload index entries from storage, dropping the values held in memory. */
+    private async resync(keys: readonly string[]): Promise<void> {
+        let pending = [...keys];
+        while (pending.length) {
+            const before = pending.map((key) => this.meta.get(key));
+            const metas = await this.storage.getMeta(this.ns, pending);
+            pending = pending.filter((key, i) => {
+                this.memory?.delete(key);
+                // Changed here while we were reading: what we read may be older or newer.
+                if (this.meta.get(key) !== before[i]) return true;
+                const stored = metas.get(key);
+                if (stored) this.indexPut(key, stored);
+                else this.forget(key);
+                return false;
+            });
+        }
+    }
+
+    /**
+     * Finish persisted writes: index the ones that are still the latest (returned), and
+     * resync those another tab changed at the same time.
+     */
+    private async indexWritten<P extends { key: string; record: StoredRecord; guard: WriteGuard }>(
+        puts: readonly P[]
+    ): Promise<Array<[P, CacheEntryMeta]>> {
+        const done: Array<[P, CacheEntryMeta]> = [];
+        const foreign: string[] = [];
+        for (const put of puts) {
+            if (put.guard.foreign) foreign.push(put.key);
+            else if (put.guard.live) {
+                this.pendingAccess.delete(put.key);
+                this.memory?.delete(put.key);
+                done.push([put, this.indexPut(put.key, put.record.meta)]);
+            }
+        }
+        if (foreign.length) await this.resync(foreign);
+        return done;
+    }
+
     // ==============================
     // Storage helpers
     // ==============================
@@ -762,7 +811,13 @@ export class CacheEngine {
         legacy = true
     ): Promise<StoredRecord | undefined> {
         let record: StoredRecord | undefined;
-        if (prefetch?.keys.has(key)) {
+        const ahead = prefetch?.seen.get(key);
+        if (
+            prefetch &&
+            ahead?.guard.live &&
+            !ahead.guard.foreign &&
+            this.meta.get(key) === ahead.meta
+        ) {
             record = prefetch.records.get(key);
         } else {
             record = (await this.storage.get(this.ns, [key])).get(key);
@@ -967,17 +1022,12 @@ export class CacheEngine {
             await this.persist(accepted);
 
             // Removed or overwritten while we were writing: that change speaks for the key.
-            const current = accepted.filter((item) => item.guard.live);
-            const entries: Array<[(typeof current)[number], CacheEntryMeta]> = [];
-            for (const item of current) {
-                this.pendingAccess.delete(item.key);
-                const m = this.indexPut(item.key, item.record.meta);
-                entries.push([item, m]);
-                if (item.rawSize !== undefined)
+            const entries = await this.indexWritten(accepted);
+            for (const [item, m] of entries) {
+                if (item.rawSize !== undefined && this.meta.get(item.key) === m)
                     this.memory?.set(item.key, item.value, item.rawSize, m.expiresAt);
-                else this.memory?.delete(item.key);
             }
-            await this.enforceBudgets(new Set(current.map((i) => i.key))).catch((err) =>
+            await this.enforceBudgets(new Set(entries.map(([i]) => i.key))).catch((err) =>
                 this.handleError(toError(err), "evict")
             );
             if (this.cfg.enableStats) {
@@ -1284,7 +1334,7 @@ export class CacheEngine {
                 this.closeGuard(guard);
             }
             if (!record) return this.recordMiss(key, mode);
-            m = adopt(record, guard.live);
+            m = adopt(record, guard.live && !guard.foreign);
         }
 
         let stale = false;
@@ -1394,10 +1444,11 @@ export class CacheEngine {
         if (this.meta.get(key) !== before) return undefined;
         const guard = this.openGuard(key, meta.tags);
         try {
-            await this.persist([{ key, record: { meta, payload: encoded.payload }, guard }]);
-            if (!guard.live) return undefined;
-            this.broadcast("set", [key]);
-            return this.indexPut(key, meta);
+            const { payload } = encoded;
+            await this.persist([{ key, record: { meta, payload }, guard }]);
+            const [written] = await this.indexWritten([{ key, record: { meta, payload }, guard }]);
+            if (written) this.broadcast("set", [key]);
+            return written?.[1];
         } finally {
             this.closeGuard(guard);
         }
@@ -1873,10 +1924,9 @@ export class CacheEngine {
             const found = new Map<string, T>();
             const forced = opt?.forceRefresh === true;
             if (!forced) {
-                const prefetch = await this.prefetch(unique);
                 const schema = opt?.schema as StandardSchemaV1<unknown, unknown> | undefined;
-                const lookups = await Promise.all(
-                    unique.map((key) => this.settledLookup(key, { schema, prefetch }))
+                const lookups = await this.withPrefetch(unique, (prefetch) =>
+                    Promise.all(unique.map((key) => this.settledLookup(key, { schema, prefetch })))
                 );
                 lookups.forEach((r, i) => {
                     if (r.hit) found.set(unique[i] as string, r.value as T);
@@ -2014,7 +2064,7 @@ export class CacheEngine {
         m.expiresAt = expiresAt ?? undefined;
         if (ttlMs !== undefined) m.ttl = ttlMs;
         m.lastAccessed = nowMs;
-        this.memory?.setExpiry(key, m.expiresAt);
+        if (this.meta.get(key) === m) this.memory?.setExpiry(key, m.expiresAt);
         this.broadcast("set", [key]);
         return true;
     }
@@ -2236,22 +2286,26 @@ export class CacheEngine {
     /** Read many keys; storage is read in ONE transaction. */
     async batchGet<T>(items: BatchGetItem[]): Promise<BatchResult<T>[]> {
         await this.ensureIndex();
-        const prefetch = await this.prefetch(items.map((i) => i.key));
-        const settled = await Promise.allSettled(
-            items.map((item) => {
-                const opt = item.options as CacheGetOptions<unknown> | undefined;
-                return this.lookup(item.key, {
-                    allowStale: opt?.staleWhileRevalidate === true,
-                    updateAccess: opt?.updateAccessTime ?? true,
-                    schema: opt?.schema,
-                    opt,
-                    prefetch,
-                }).then((r) => {
-                    if (r.hit && r.stale && opt?.revalidate)
-                        this.revalidateInBackground(item.key, r.meta, opt);
-                    return r;
-                });
-            })
+        const lookUp = (prefetch: Prefetch): Promise<PromiseSettledResult<Lookup>[]> =>
+            Promise.allSettled(
+                items.map((item) => {
+                    const opt = item.options as CacheGetOptions<unknown> | undefined;
+                    return this.lookup(item.key, {
+                        allowStale: opt?.staleWhileRevalidate === true,
+                        updateAccess: opt?.updateAccessTime ?? true,
+                        schema: opt?.schema,
+                        opt,
+                        prefetch,
+                    }).then((r) => {
+                        if (r.hit && r.stale && opt?.revalidate)
+                            this.revalidateInBackground(item.key, r.meta, opt);
+                        return r;
+                    });
+                })
+            );
+        const settled = await this.withPrefetch(
+            items.map((i) => i.key),
+            lookUp
         );
         return items.map((item, i) => {
             const result = settled[i] as PromiseSettledResult<Lookup>;
@@ -2275,7 +2329,11 @@ export class CacheEngine {
         return out;
     }
 
-    private async prefetch(keys: readonly string[]): Promise<Prefetch> {
+    /** Read what `fn` needs in one transaction, and run it. */
+    private async withPrefetch<T>(
+        keys: readonly string[],
+        fn: (prefetch: Prefetch) => Promise<T>
+    ): Promise<T> {
         const nowMs = Date.now();
         const needed = [...new Set(keys)].filter((k) => {
             const m = this.meta.get(k);
@@ -2287,8 +2345,15 @@ export class CacheEngine {
                 this.memory.get(k, nowMs) !== undefined
             );
         });
-        const records = needed.length ? await this.storage.get(this.ns, needed) : new Map();
-        return { keys: new Set(needed), records };
+        const seen = new Map(
+            needed.map((k) => [k, { meta: this.meta.get(k), guard: this.openGuard(k) }])
+        );
+        try {
+            const records = needed.length ? await this.storage.get(this.ns, needed) : new Map();
+            return await fn({ records, seen });
+        } finally {
+            for (const { guard } of seen.values()) this.closeGuard(guard);
+        }
     }
 
     async batchDelete(keys: string[]): Promise<BatchResult<null>[]> {
@@ -2674,11 +2739,7 @@ export class CacheEngine {
             const puts = chunk.map((c) => ({ ...c, guard: this.openGuard(c.key) }));
             try {
                 await this.persist(puts);
-                for (const { key, record, guard } of puts) {
-                    if (!guard.live) continue;
-                    this.memory?.delete(key);
-                    this.indexPut(key, record.meta);
-                }
+                await this.indexWritten(puts);
             } finally {
                 for (const { guard } of puts) this.closeGuard(guard);
             }
@@ -2763,7 +2824,7 @@ export class CacheEngine {
                 }
                 await this.persist(puts);
                 const done = puts.filter((p) => p.guard.live);
-                for (const { key, record } of done) this.indexPut(key, record.meta);
+                await this.indexWritten(puts);
                 rotated += done.length;
                 if (done.length)
                     this.broadcast(
@@ -3233,6 +3294,8 @@ export class CacheEngine {
         if ((message.store ?? "cache") !== this.cfg.storeName) return;
         if ((message.namespace ?? "") !== this.ns) return;
         const keys = message.key !== undefined ? [message.key] : (message.keys ?? []);
+        for (const key of message.type === "clear" ? [...this.guards.keys()] : keys)
+            for (const guard of this.guards.get(key) ?? []) guard.foreign = true;
         // What this tab is still computing predates the invalidation in the other one.
         if (message.type === "clear") this.outdateWhere(() => true);
         else if (message.type === "delete") this.outdate(keys);
@@ -3243,16 +3306,7 @@ export class CacheEngine {
             switch (message.type) {
                 case "set": {
                     for (const key of keys) this.memory?.delete(key);
-                    const before = keys.map((key) => this.meta.get(key));
-                    const metas = await this.storage.getMeta(this.ns, keys);
-                    for (const [i, key] of keys.entries()) {
-                        // Written here while we were reading: our index is newer.
-                        if (this.meta.get(key) !== before[i]) continue;
-                        this.memory?.delete(key);
-                        const stored = metas.get(key);
-                        if (stored) this.indexPut(key, stored);
-                        else this.forget(key);
-                    }
+                    await this.resync(keys);
                     break;
                 }
                 case "delete":
