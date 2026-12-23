@@ -3,13 +3,13 @@
     "name": "core (createCache)",
     "path": "dist/index.js",
     "import": "{ createCache }",
-    "limit": "21 kB"
+    "limit": "23 kB"
   },
   {
     "name": "react",
     "path": "dist/react.js",
     "import": "{ useCache }",
-    "limit": "22 kB",
+    "limit": "24 kB",
     "ignore": ["react"]
   },
   {
@@ -29,7 +29,7 @@
     "name": "fetch",
     "path": "dist/fetch.js",
     "import": "{ cachedFetch }",
-    "limit": "2.5 kB"
+    "limit": "3 kB"
   },
   {
     "name": "devtools",

@@ -6,7 +6,7 @@
 [![npm downloads](https://img.shields.io/npm/dm/cache-craft-engine.svg?style=for-the-badge)](https://www.npmjs.com/package/cache-craft-engine)
 [![CI](https://img.shields.io/github/actions/workflow/status/MJavadSF/CacheCraft/ci.yml?style=for-the-badge&label=CI)](https://github.com/MJavadSF/CacheCraft/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
-[![TypeScript](https://img.shields.io/badge/TypeScript-7.0-blue.svg?style=for-the-badge)](https://www.typescriptlang.org/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-7.1-blue.svg?style=for-the-badge)](https://www.typescriptlang.org/)
 
 **A production-grade browser cache — IndexedDB / OPFS, cross-tab coherent, encrypted, observable.**
 
@@ -29,7 +29,7 @@
 - **Safe evolution** — Standard Schema validation (Zod, Valibot, ArkType…) and `schemaVersion` + `migrate()`.
 - **Integrations** — React (hooks, provider, Suspense), Vue, Svelte, TanStack Query persister, `cachedFetch` with HTTP semantics, Service Worker / Workbox handler, OpenTelemetry.
 - **DevTools panel** — browse, edit, invalidate and monitor every cache on the page.
-- **SSR-safe and tree-shakeable** — ~19 kB brotli for the core, subpath entry points for everything else.
+- **SSR-safe and tree-shakeable** — ~21 kB brotli for the core, subpath entry points for everything else.
 
 ---
 
@@ -89,6 +89,32 @@ const data = await cache.getOrSet(
 
 Concurrent calls for the same key share one factory run. If every waiting caller aborts, the factory's `signal` is aborted too.
 
+`forceRefresh` never joins an older run, and removing, clearing or setting a key while its factory runs keeps the outdated result out of the cache.
+
+The lifetime can depend on the value, and some values need not be cached at all:
+
+```ts
+await cache.getOrSet("token", fetchToken, {
+    ttl: (token) => token.expiresIn * 1000,   // null = never expires
+    shouldCache: (token) => token.valid,      // false: return it without storing it
+});
+```
+
+### Many keys, one request
+
+```ts
+const users = await cache.getOrSetMany(
+    ["user:1", "user:2", "user:3"],
+    async (missing, { signal }) => {
+        const list = await api.usersByIds(missing.map((k) => k.slice(5)), { signal });
+        return new Map(list.map((u) => [`user:${u.id}`, u])); // or an object, or an aligned array
+    },
+    { ttl: "5m", tags: ["users"] }
+); // Map<string, User>
+```
+
+Only missing keys are requested; keys already being loaded by a `getOrSet` are shared, not loaded twice.
+
 ### Other everyday helpers
 
 ```ts
@@ -126,6 +152,14 @@ Each namespace has its own budget, index and eviction. Plugin factories (`plugin
 | `"localStorage"`   | ✅ | Tiny caches where IndexedDB is unavailable (~5 MB) |
 | `"sessionStorage"` | per tab | Tab-scoped data |
 | your adapter       | — | Implement `StorageAdapter` (contract tests included in the repo) |
+
+When a backend may be blocked (private browsing, embedded web views), pass a fallback chain:
+
+```ts
+createCache({ storage: ["indexeddb", "memory"] }); // the first one that works
+```
+
+A skipped backend is reported through `onError` (`STORAGE_FALLBACK`), and `cache.info.storage` tells which one is in use. On a server only the first entry is considered.
 
 Several logical stores can share one database (`storeName`); object stores are created automatically.
 
@@ -297,7 +331,9 @@ const handler = createFetchHandler(cache, { strategy: "network-first", networkTi
 self.addEventListener("fetch", (e) => e.respondWith(handler({ request: e.request })));
 ```
 
-- `"http"` (default) honours `Cache-Control` (`max-age`, `no-store`, `no-cache`, `must-revalidate`), `Expires`, and revalidates with `ETag` / `Last-Modified` (a 304 refreshes the entry).
+- `"http"` (default) honours `Cache-Control` (`max-age`, `no-store`, `no-cache`, `must-revalidate`), `Expires`, `stale-while-revalidate`, `stale-if-error`, and revalidates with `ETag` / `Last-Modified` (a 304 refreshes the entry).
+- `Vary` is honoured (opt out with `ignoreVary`). Cross-origin, scripts only see `Vary` if the server lists it in `Access-Control-Expose-Headers`; otherwise name the headers in `varyHeaders`, or `clear()` the cache on logout.
+- Range requests go straight to the network, and partial (`206`) responses are never stored.
 - Strategies: `http`, `cache-first`, `network-first`, `stale-while-revalidate`, `cache-only`, `network-only`.
 - Concurrent requests for the same URL share one network request; responses carry `x-cachecraft-cache: HIT | MISS | STALE | REVALIDATED`.
 
@@ -375,7 +411,7 @@ await cache.destroy();            // flush, stop timers, release storage
 |---|---|---|
 | `dbName` / `storeName` | `"cache-db"` / `"cache"` | Database and logical store |
 | `namespace` | `""` | Isolated key space |
-| `storage` | `"indexeddb"` | `"opfs"`, `"memory"`, `"localStorage"`, `"sessionStorage"`, adapter or factory |
+| `storage` | `"indexeddb"` | `"opfs"`, `"memory"`, `"localStorage"`, `"sessionStorage"`, adapter or factory, or an array of these (fallback chain) |
 | `maxSize` | `"100MB"` | Byte budget (per namespace) |
 | `maxEntries` | ∞ | Entry budget |
 | `tagQuotas` | — | `{ [tag]: { maxEntries?, maxSize? } }` |
@@ -402,13 +438,13 @@ Durations accept numbers (ms) or strings: `"500ms"`, `"30s"`, `"5m"`, `"1h30m"`,
 
 ## 🔑 API reference
 
-**CacheEngine** — `get`, `set`, `getOrSet`, `peek`, `getWithMeta`, `has`, `touch`, `update`, `remove` (`delete`), `clear`, `namespace`, `keys`, `count`, `size`, `keysByTag`, `allTags`, `invalidateByTag(s)`, `invalidateByPattern`, `setBlob`, `getBlob`, `batchSet`, `batchGet`, `getMany`, `batchDelete`, `query`, `queryMeta`, `getStats`, `getDetailedStats`, `resetStats`, `getHealth`, `getStorageInfo`, `requestPersistence`, `export`, `exportJSON`, `exportBlob`, `import`, `importJSON`, `importBlob`, `rotateKey`, `migrateLegacy`, `dropLegacyData`, `cleanup`, `startAutoCleanup`, `stopAutoCleanup`, `flushAccessMetadata`, `ready`, `refresh`, `use`, `removePlugin`, `getPlugins`, `on`, `off`, `once`, `destroy`, `info`, `isDestroyed`.
+**CacheEngine** — `get`, `set`, `getOrSet`, `getOrSetMany`, `peek`, `getWithMeta`, `has`, `touch`, `update`, `remove` (`delete`), `clear`, `namespace`, `keys`, `count`, `size`, `keysByTag`, `allTags`, `invalidateByTag(s)`, `invalidateByPattern`, `setBlob`, `getBlob`, `batchSet`, `batchGet`, `getMany`, `batchDelete`, `query`, `queryMeta`, `getStats`, `getDetailedStats`, `resetStats`, `getHealth`, `getStorageInfo`, `requestPersistence`, `export`, `exportJSON`, `exportBlob`, `import`, `importJSON`, `importBlob`, `rotateKey`, `migrateLegacy`, `dropLegacyData`, `cleanup`, `startAutoCleanup`, `stopAutoCleanup`, `flushAccessMetadata`, `ready`, `refresh`, `use`, `removePlugin`, `getPlugins`, `on`, `off`, `once`, `destroy`, `info`, `isDestroyed`.
 
 **Factories** — `createCache`, `createClientCache`, `createTypedCache`.
 
 **Entry points** — `cache-craft-engine`, `/react`, `/vue`, `/svelte`, `/tanstack-query`, `/fetch`, `/opentelemetry`, `/devtools`, `/plugins`, `/admin`.
 
-**Errors** (all extend `CacheError` with a stable `code`): `QuotaExceededError` (`QUOTA_EXCEEDED`), `EncryptionError` (`ENCRYPTION_ERROR`), `UnsupportedEnvironmentError` (`UNSUPPORTED_ENV`), `TimeoutError` (`TIMEOUT`), `SchemaValidationError` (`SCHEMA_INVALID`); plus codes `INVALID_KEY`, `INVALID_VALUE`, `INVALID_ENTRY`, `INVALID_DURATION`, `INVALID_SIZE`, `UNKNOWN_SERIALIZER`, `PLUGIN_REJECTED`, `DESTROYED`, `TX_FAILED`, `IDB_BLOCKED`.
+**Errors** (all extend `CacheError` with a stable `code`): `QuotaExceededError` (`QUOTA_EXCEEDED`), `EncryptionError` (`ENCRYPTION_ERROR`), `UnsupportedEnvironmentError` (`UNSUPPORTED_ENV`), `TimeoutError` (`TIMEOUT`), `SchemaValidationError` (`SCHEMA_INVALID`); plus codes `INVALID_KEY`, `INVALID_VALUE`, `INVALID_ENTRY`, `INVALID_DURATION`, `INVALID_SIZE`, `UNKNOWN_SERIALIZER`, `PLUGIN_REJECTED`, `DESTROYED`, `TX_FAILED`, `IDB_BLOCKED`, `ENTRY_TOO_LARGE`, `STORAGE_FALLBACK`.
 
 ---
 
@@ -440,7 +476,7 @@ npm run bench          # browser benchmarks vs idb-keyval / localForage / Dexie
 npm run verify         # everything above (runs before publish)
 ```
 
-Releases: bump `version`, update `CHANGELOG.md`, push a `vX.Y.Z` tag — CI verifies and publishes with npm provenance.
+Releases: bump `version`, update `CHANGELOG.md`, push a `vX.Y.Z` tag — GitHub Actions verifies and publishes it with npm Trusted Publishing (no token; provenance included).
 
 ---
 

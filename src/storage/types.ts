@@ -32,6 +32,8 @@ export type WriteOp =
           lastAccessed?: number | undefined;
           accessDelta?: number | undefined;
           expiresAt?: number | null | undefined;
+          /** New original TTL in ms (`undefined` leaves it unchanged). */
+          ttl?: number | undefined;
       }
     | { type: "delete"; key: string }
     /** Delete only if the *stored* record is (still) expired at `now`. */
@@ -79,6 +81,13 @@ export interface StorageAdapter {
     hasLegacy?(): Promise<boolean>;
     /** Optional: delete all ≤0.5 data. Returns how many records were removed. */
     dropLegacy?(): Promise<number>;
+
+    /**
+     * Optional: delete ≤0.5 records so that a removed key cannot come back from them.
+     * Without `keys`: every record of the namespace (for the root: all of them,
+     * because ≤0.5 root keys and namespaced keys cannot be told apart).
+     */
+    deleteLegacy?(namespace: string, keys?: readonly string[]): Promise<void>;
 
     /** Release connections / handles. The adapter may be reopened by a later call. */
     close(): void;

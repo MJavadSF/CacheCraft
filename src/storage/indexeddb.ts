@@ -49,6 +49,11 @@ function wrapError(error: DOMException | Error | null | undefined): Error {
     );
 }
 
+/** `request.error` throws while the request is pending. */
+function isFailed(request: IDBRequest): boolean {
+    return request.readyState === "done" && request.error !== null;
+}
+
 function openRequest(
     name: string,
     version: number | undefined,
@@ -244,27 +249,20 @@ export class IndexedDBAdapter implements StorageAdapter {
             throw wrapError(error as Error);
         }
         const requests = fn(tx);
-        if (requests.length === 0) return result();
+        const last = requests[requests.length - 1];
+        if (!last) return result();
         return new Promise<T>((resolve, reject) => {
-            let pending = requests.length;
-            const fail = (): void =>
-                reject(wrapError(tx.error ?? requests.find((r) => r.error)?.error));
-            for (const req of requests) {
-                const onsuccess = req.onsuccess;
-                req.onsuccess = (event) => {
-                    if (onsuccess)
-                        (onsuccess as (this: IDBRequest, ev: Event) => void).call(req, event);
-                    if (--pending === 0) {
-                        try {
-                            resolve(result());
-                        } catch (error) {
-                            reject(error);
-                        }
-                    }
-                };
-                req.onerror = fail;
-            }
-            tx.onabort = fail;
+            // Requests of one transaction succeed in order: when the last one is done, all
+            // results are in. One listener instead of one per request keeps big batches cheap.
+            last.onsuccess = () => {
+                try {
+                    resolve(result());
+                } catch (error) {
+                    reject(error);
+                }
+            };
+            tx.onabort = () =>
+                reject(wrapError(tx.error ?? requests.find((r) => isFailed(r))?.error));
         });
     }
 
@@ -290,50 +288,46 @@ export class IndexedDBAdapter implements StorageAdapter {
     async getMeta(namespace: string, keys: readonly string[]): Promise<Map<string, StoredMeta>> {
         const out = new Map<string, StoredMeta>();
         if (keys.length === 0) return out;
+        let requests: IDBRequest[] = [];
         return this.read(
             [this.metaStore],
             (tx) => {
                 const store = tx.objectStore(this.metaStore);
-                return keys.map((key) => {
-                    const req = store.get([namespace, key]);
-                    req.onsuccess = () => {
-                        if (req.result !== undefined) out.set(key, req.result as StoredMeta);
-                    };
-                    return req;
-                });
+                requests = keys.map((key) => store.get([namespace, key]));
+                return requests;
             },
-            () => out
+            () => {
+                for (let i = 0; i < keys.length; i++) {
+                    const meta = requests[i]?.result as StoredMeta | undefined;
+                    if (meta !== undefined) out.set(keys[i] as string, meta);
+                }
+                return out;
+            }
         );
     }
 
     async get(namespace: string, keys: readonly string[]): Promise<Map<string, StoredRecord>> {
         const out = new Map<string, StoredRecord>();
         if (keys.length === 0) return out;
-        const metas = new Map<string, StoredMeta>();
-        const payloads = new Map<string, StoredPayload>();
+        let requests: IDBRequest[] = [];
         return this.read(
             [this.dataStore, this.metaStore],
             (tx) => {
                 const data = tx.objectStore(this.dataStore);
                 const meta = tx.objectStore(this.metaStore);
-                const requests: IDBRequest[] = [];
+                requests = [];
                 for (const key of keys) {
-                    const m = meta.get([namespace, key]);
-                    m.onsuccess = () => {
-                        if (m.result !== undefined) metas.set(key, m.result as StoredMeta);
-                    };
-                    const d = data.get([namespace, key]);
-                    d.onsuccess = () => {
-                        if (d.result !== undefined) payloads.set(key, d.result as StoredPayload);
-                    };
-                    requests.push(m, d);
+                    const id = [namespace, key];
+                    requests.push(meta.get(id), data.get(id));
                 }
                 return requests;
             },
             () => {
-                for (const [key, m] of metas) {
-                    const payload = payloads.get(key);
-                    if (payload !== undefined) out.set(key, { meta: m, payload });
+                for (let i = 0; i < keys.length; i++) {
+                    const meta = requests[2 * i]?.result as StoredMeta | undefined;
+                    const payload = requests[2 * i + 1]?.result as StoredPayload | undefined;
+                    if (meta !== undefined && payload !== undefined)
+                        out.set(keys[i] as string, { meta, payload });
                 }
                 return out;
             }
@@ -388,6 +382,7 @@ export class IndexedDBAdapter implements StorageAdapter {
                             if (op.accessDelta) stored.accessCount += op.accessDelta;
                             if (op.expiresAt === null) delete stored.expiresAt;
                             else if (op.expiresAt !== undefined) stored.expiresAt = op.expiresAt;
+                            if (op.ttl !== undefined) stored.ttl = op.ttl;
                             meta.put(stored, id);
                         };
                         break;
@@ -510,6 +505,23 @@ export class IndexedDBAdapter implements StorageAdapter {
             this.legacyCount = Math.max(this.legacyCount - 1, 0);
         }
         return moved.record;
+    }
+
+    async deleteLegacy(namespace: string, keys?: readonly string[]): Promise<void> {
+        if (!(await this.hasLegacy())) return;
+        await this.run([this.storeName], "readwrite", (tx) => {
+            const legacy = tx.objectStore(this.storeName);
+            if (keys) {
+                for (const key of keys) legacy.delete(namespace ? `${namespace}:${key}` : key);
+            } else if (namespace) {
+                // "ns:" … "ns;" bounds every key with that prefix (";" follows ":").
+                legacy.delete(IDBKeyRange.bound(`${namespace}:`, `${namespace};`, false, true));
+            } else {
+                legacy.clear();
+            }
+            return () => undefined;
+        });
+        this.legacyCount = null; // recount on the next check
     }
 
     async dropLegacy(): Promise<number> {

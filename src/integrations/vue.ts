@@ -121,6 +121,15 @@ export function useCache<T>(
         }
     };
 
+    /** A write landed: an older request still in flight must not replace it. */
+    const settle = (value: T): void => {
+        request++;
+        data.value = value;
+        error.value = null;
+        isLoading.value = false;
+        isValidating.value = false;
+    };
+
     watch(
         () => [toValue(key), toValue(options?.enabled ?? true)] as const,
         ([k, enabled], _old, onCleanup) => {
@@ -138,7 +147,7 @@ export function useCache<T>(
             const watched = currentKey;
             const offs = [
                 engine.on("set", (e: CacheEventData) => {
-                    if (e.key === watched && e.value !== undefined) data.value = e.value as T;
+                    if (e.key === watched && e.value !== undefined) settle(e.value as T);
                 }),
                 engine.on("sync", (e: CacheEventData) => {
                     if (e.key === undefined || e.key === watched) {
@@ -199,7 +208,7 @@ export function useCache<T>(
             const previous = data.value;
             const next =
                 typeof value === "function" ? (value as (c: T | undefined) => T)(previous) : value;
-            data.value = next;
+            settle(next);
             try {
                 await engine.set(currentKey, next, cacheOptions(options) as CacheSetOptions);
             } catch (err) {

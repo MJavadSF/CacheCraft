@@ -47,6 +47,14 @@ export async function tour(): Promise<void> {
     );
     console.log(report);
 
+    // Many keys, one request (1.1).
+    const names = await cache.getOrSetMany<string>(
+        ["name:1", "name:2"],
+        async (missing) => missing.map((key) => `Name of ${key}`),
+        { ttl: (name) => (name ? "1h" : null), shouldCache: (name) => name !== "" }
+    );
+    console.log(names.get("name:1"));
+
     // Small helpers.
     await cache.touch("user:1", "2h");
     await cache.update<number>("visits", (n) => (n ?? 0) + 1);

@@ -119,6 +119,7 @@ export class MemoryAdapter implements StorageAdapter {
                     if (op.accessDelta) r.meta.accessCount += op.accessDelta;
                     if (op.expiresAt === null) delete r.meta.expiresAt;
                     else if (op.expiresAt !== undefined) r.meta.expiresAt = op.expiresAt;
+                    if (op.ttl !== undefined) r.meta.ttl = op.ttl;
                     break;
                 }
             }

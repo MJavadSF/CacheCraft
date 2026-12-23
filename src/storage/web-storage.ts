@@ -149,6 +149,7 @@ export class WebStorageAdapter implements StorageAdapter {
                         if (op.accessDelta) meta.accessCount += op.accessDelta;
                         if (op.expiresAt === null) delete meta.expiresAt;
                         else if (op.expiresAt !== undefined) meta.expiresAt = op.expiresAt;
+                        if (op.ttl !== undefined) meta.ttl = op.ttl;
                         set(m, JSON.stringify(meta));
                         break;
                     }

@@ -1,8 +1,8 @@
 import { CacheError } from "../errors";
 import type { StorageOption } from "../types";
+import { DeferredAdapter, type StorageCandidate } from "./deferred";
 import { IndexedDBAdapter } from "./indexeddb";
 import { MemoryAdapter } from "./memory";
-import { OPFSAdapter } from "./opfs";
 import type { StorageAdapter } from "./types";
 import { WebStorageAdapter } from "./web-storage";
 
@@ -39,24 +39,77 @@ function create(kind: string, dbName: string, storeName: string): StorageAdapter
         case "sessionStorage":
             return WebStorageAdapter.from(kind, dbName, storeName);
         case "opfs":
-            return new OPFSAdapter(dbName, storeName);
+            // Its code is only downloaded by apps that use it.
+            return new DeferredAdapter([
+                {
+                    kind: "opfs",
+                    persistent: true,
+                    load: async () => {
+                        const { OPFSAdapter } = await import("./opfs");
+                        return new OPFSAdapter(dbName, storeName);
+                    },
+                },
+            ]);
         default:
             throw new CacheError(`Unknown storage "${kind}"`, "INVALID_CONFIG");
     }
 }
 
+/** No `window` and not a worker: Node, or an edge runtime. */
+function isServer(): boolean {
+    return (
+        typeof window === "undefined" &&
+        typeof (globalThis as { WorkerGlobalScope?: unknown }).WorkerGlobalScope === "undefined"
+    );
+}
+
+function acquireChain(
+    options: readonly StorageOption[],
+    dbName: string,
+    storeName: string,
+    onSkip: ((kind: string, error: Error) => void) | undefined
+): { adapter: StorageAdapter; release: () => void } {
+    const [first] = options;
+    if (first === undefined) throw new CacheError("`storage: []` is empty", "INVALID_CONFIG");
+    if (options.length === 1 || isServer()) return acquireStorage(first, dbName, storeName, onSkip);
+    const releases: Array<() => void> = [];
+    let released = false;
+    const candidates = options.map((option): StorageCandidate => {
+        const kind = typeof option === "string" ? option : "custom";
+        return {
+            kind,
+            persistent: kind !== "memory" && kind !== "sessionStorage",
+            load: () => {
+                const { adapter, release } = acquireStorage(option, dbName, storeName, onSkip);
+                if (released) release();
+                else releases.push(release);
+                return adapter;
+            },
+        };
+    });
+    return {
+        adapter: new DeferredAdapter(candidates, onSkip),
+        release: () => {
+            released = true;
+            for (const release of releases.splice(0)) release();
+        },
+    };
+}
+
 export function acquireStorage(
     option: StorageOption,
     dbName: string,
-    storeName: string
+    storeName: string,
+    onSkip?: (kind: string, error: Error) => void
 ): { adapter: StorageAdapter; release: () => void } {
+    if (Array.isArray(option)) return acquireChain(option, dbName, storeName, onSkip);
     if (typeof option === "function") {
         const adapter = option({ dbName, storeName });
         return { adapter, release: () => adapter.close() };
     }
     if (typeof option === "object") {
         // A user-owned instance: its lifecycle is the caller's.
-        return { adapter: option, release: () => undefined };
+        return { adapter: option as StorageAdapter, release: () => undefined };
     }
     const id = `${option}\u0000${dbName}\u0000${storeName}`;
     let entry = shared.get(id);

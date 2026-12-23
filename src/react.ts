@@ -283,6 +283,15 @@ export function useCache<T>(
         };
     }, [enabled, load]);
 
+    /** A write landed: an older request still in flight must not replace it. */
+    const settle = useCallback(() => {
+        requestRef.current++;
+        setHasResult(true);
+        setError(null);
+        setIsLoading(false);
+        setIsValidating(false);
+    }, []);
+
     // Keep every hook on this key in sync with writes from anywhere (incl. other tabs).
     useEffect(() => {
         if (!engine || key === null || !enabled) return;
@@ -290,8 +299,8 @@ export function useCache<T>(
         const onSet = (e: CacheEventData): void => {
             if (e.key !== key) return;
             if ("value" in e && e.value !== undefined) {
+                settle();
                 setData(e.value as T);
-                setHasResult(true);
             }
         };
         const onSync = (e: CacheEventData): void => {
@@ -314,7 +323,7 @@ export function useCache<T>(
         return () => {
             for (const off of offs) off();
         };
-    }, [engine, key, enabled, load]);
+    }, [engine, key, enabled, load, settle]);
 
     const revalidateOnFocus = options?.revalidateOnFocus ?? false;
     useEffect(() => {
@@ -355,8 +364,8 @@ export function useCache<T>(
                 typeof value === "function"
                     ? (value as (current: T | undefined) => T)(previous)
                     : value;
+            settle();
             setData(next);
-            setHasResult(true);
             try {
                 await engine.set(
                     key,
@@ -370,7 +379,7 @@ export function useCache<T>(
                 throw err;
             }
         },
-        [engine, key]
+        [engine, key, settle]
     );
 
     const shown = hasResult || data !== undefined ? data : options?.fallbackData;
@@ -391,10 +400,32 @@ export function useCache<T>(
 
 type SuspenseRecord =
     | { status: "pending"; promise: Promise<unknown> }
-    | { status: "done"; value: unknown }
+    | { status: "done"; value: unknown; shown?: boolean }
     | { status: "error"; error: Error };
 
-const suspenseRecords = new Map<string, SuspenseRecord>();
+const suspenseRecords = new WeakMap<CacheEngine, Map<string, SuspenseRecord>>();
+
+/**
+ * Records of one engine. They outlive components (React discards the state of a tree that
+ * suspends), so they follow the engine's events for as long as the engine exists.
+ */
+function recordsOf(engine: CacheEngine): Map<string, SuspenseRecord> {
+    const existing = suspenseRecords.get(engine);
+    if (existing) return existing;
+    const records = new Map<string, SuspenseRecord>();
+    suspenseRecords.set(engine, records);
+    const update = (e: CacheEventData): void => {
+        if (e.key !== undefined && e.event === "set" && e.value !== undefined) {
+            if (records.has(e.key)) records.set(e.key, { status: "done", value: e.value });
+            return;
+        }
+        for (const key of e.key === undefined ? [...records.keys()] : [e.key]) {
+            if (records.get(key)?.status !== "pending") records.delete(key);
+        }
+    };
+    for (const event of ["set", "delete", "clear", "sync"] as const) engine.on(event, update);
+    return records;
+}
 
 /**
  * Suspense flavour of {@link useCache}: suspends until the value is available and
@@ -409,40 +440,58 @@ export function useSuspenseCache<T>(
     if (!engine) {
         throw new Error("useSuspenseCache needs a browser engine (it cannot run during SSR)");
     }
-    const id = `${engine.id}\u0000${key}`;
+    const records = recordsOf(engine);
     const [, force] = useState(0);
+    const latest = useRef({ factory, options });
+    latest.current = { factory, options };
 
     useEffect(() => {
-        const drop = (e: CacheEventData): void => {
-            if (e.key !== undefined && e.key !== key) return;
-            const record = suspenseRecords.get(id);
-            if (e.event === "set" && "value" in e && e.value !== undefined) {
-                suspenseRecords.set(id, { status: "done", value: e.value });
-            } else if (record?.status !== "pending") {
-                suspenseRecords.delete(id);
-            }
-            force((n) => n + 1);
+        const rerender = (e: CacheEventData): void => {
+            if (e.key === undefined || e.key === key) force((n) => n + 1);
         };
         const offs = (["set", "delete", "clear", "sync"] as CacheEvent[]).map((ev) =>
-            engine.on(ev, drop)
+            engine.on(ev, rerender)
         );
+        // Shown again after an unmount: the entry may have expired since, so check it in
+        // the background (a cache hit costs no request).
+        const record = records.get(key);
+        if (record?.status === "done") {
+            if (record.shown) {
+                const { factory, options } = latest.current;
+                engine.getOrSet<T>(key, factory, toCacheOptions(options)).then(
+                    (value) => {
+                        if (records.get(key) === record && value !== record.value) {
+                            record.value = value;
+                            force((n) => n + 1);
+                        }
+                    },
+                    () => undefined
+                );
+            }
+            record.shown = true;
+        }
         return () => {
             for (const off of offs) off();
         };
-    }, [engine, id, key]);
+    }, [engine, records, key]);
 
-    let record = suspenseRecords.get(id);
+    let record = records.get(key);
     if (!record) {
-        const promise = engine.getOrSet<T>(key, factory, toCacheOptions(options)).then(
-            (value) => {
-                suspenseRecords.set(id, { status: "done", value });
-            },
-            (error) => {
-                suspenseRecords.set(id, { status: "error", error: toError(error) });
-            }
-        );
-        record = { status: "pending", promise };
-        suspenseRecords.set(id, record);
+        const pending: SuspenseRecord = {
+            status: "pending",
+            // Only settle our own record: a write may have replaced it meanwhile.
+            promise: engine.getOrSet<T>(key, factory, toCacheOptions(options)).then(
+                (value) => {
+                    if (records.get(key) === pending) records.set(key, { status: "done", value });
+                },
+                (error) => {
+                    if (records.get(key) === pending)
+                        records.set(key, { status: "error", error: toError(error) });
+                }
+            ),
+        };
+        record = pending;
+        records.set(key, record);
     }
     if (record.status === "pending") throw record.promise;
     if (record.status === "error") {
@@ -450,7 +499,7 @@ export function useSuspenseCache<T>(
         // then forget it so a remount (error boundary reset) tries again.
         const failed = record;
         const timer = setTimeout(() => {
-            if (suspenseRecords.get(id) === failed) suspenseRecords.delete(id);
+            if (records.get(key) === failed) records.delete(key);
         }, 1000);
         (timer as { unref?: () => void }).unref?.();
         throw record.error;
@@ -461,11 +510,11 @@ export function useSuspenseCache<T>(
             ...toCacheOptions(options),
             forceRefresh: true,
         });
-        suspenseRecords.set(id, { status: "done", value });
+        records.set(key, { status: "done", value, shown: true });
         force((n) => n + 1);
     };
     const mutate: UseCacheState<T>["mutate"] = async (value) => {
-        const current = (suspenseRecords.get(id) as { value?: T } | undefined)?.value;
+        const current = (records.get(key) as { value?: T } | undefined)?.value;
         const next =
             typeof value === "function" ? (value as (c: T | undefined) => T)(current) : value;
         await engine.set(key, next, toCacheOptions(options) as CacheSetOptions);
